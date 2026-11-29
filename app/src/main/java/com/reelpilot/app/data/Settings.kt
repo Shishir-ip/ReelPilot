@@ -51,7 +51,10 @@ data class AppSettings(
     val geminiApis: String = "",         // JSON pool of Gemini API keys (request limits)
     val geminiPrompt: String = "",       // blank = built-in default Gemini prompt
     val scrapGeminiPrompt: String = "",  // blank = built-in default scrap-rewrite prompt
-    val captionMethods: String = ""      // JSON {"details":"false",...}; blank = all on
+    val captionMethods: String = "",     // JSON {"details":"false",...}; blank = all on
+    // Multi-bot: each bot has its own queue, serial, interval and target apps.
+    // Blank = legacy single-bot mode (botToken/intervalHours/targets above).
+    val bots: String = ""                // JSON array of BotConfig
 )
 
 class SettingsRepo(private val context: Context) {
@@ -89,6 +92,7 @@ class SettingsRepo(private val context: Context) {
         val GEMINI_PROMPT = stringPreferencesKey("gemini_prompt")
         val SCRAP_GEMINI_PROMPT = stringPreferencesKey("scrap_gemini_prompt")
         val CAPTION_METHODS = stringPreferencesKey("caption_methods")
+        val BOTS = stringPreferencesKey("bots")
     }
 
     val flow: Flow<AppSettings> = context.dataStore.data.map { p ->
@@ -126,13 +130,61 @@ class SettingsRepo(private val context: Context) {
             geminiApis = p[Keys.GEMINI_APIS] ?: "",
             geminiPrompt = p[Keys.GEMINI_PROMPT] ?: "",
             scrapGeminiPrompt = p[Keys.SCRAP_GEMINI_PROMPT] ?: "",
-            captionMethods = p[Keys.CAPTION_METHODS] ?: ""
+            captionMethods = p[Keys.CAPTION_METHODS] ?: "",
+            bots = p[Keys.BOTS] ?: ""
         )
     }
 
     suspend fun current(): AppSettings = flow.first()
 
-    suspend fun setBotToken(v: String) = context.dataStore.edit { it[Keys.TOKEN] = v.trim() }
+    suspend fun setBotToken(v: String) {
+        val t = v.trim()
+        context.dataStore.edit { it[Keys.TOKEN] = t }
+        syncPrimary { it.copy(token = t) }
+    }
+
+    // ---- Multi-bot management -------------------------------------------
+    // The bots JSON is authoritative once present; the legacy single-bot
+    // keys are kept in sync with the PRIMARY (lowest serial) bot so older
+    // screens/commands keep working.
+
+    private suspend fun writeBots(list: List<BotConfig>) {
+        val normalized = list
+            .sortedWith(compareBy({ it.serial }, { it.id }))
+            .mapIndexed { i, b -> b.copy(serial = i + 1) }
+        context.dataStore.edit { p ->
+            p[Keys.BOTS] = BotConfig.toJson(normalized)
+            normalized.firstOrNull()?.let { prim ->
+                p[Keys.TOKEN] = prim.token
+                p[Keys.INTERVAL] = prim.intervalHours
+                p[Keys.TARGETS] = prim.targets
+                p[Keys.NEXT_POST_AT] = prim.nextPostAt
+                p[Keys.LAST_CHAT_ID] = prim.lastChatId
+            }
+        }
+    }
+
+    /** Apply a change to the primary bot when the multi-bot list exists. */
+    private suspend fun syncPrimary(change: (BotConfig) -> BotConfig) {
+        val s = current()
+        if (s.bots.isBlank()) return
+        val bots = effectiveBots(s)
+        val prim = bots.firstOrNull() ?: return
+        writeBots(bots.map { if (it.id == prim.id) change(it) else it })
+    }
+
+    suspend fun setBots(list: List<BotConfig>) = writeBots(list)
+
+    suspend fun updateBot(bot: BotConfig) {
+        val list = effectiveBots(current()).toMutableList()
+        val i = list.indexOfFirst { it.id == bot.id }
+        if (i >= 0) list[i] = bot else list.add(bot)
+        writeBots(list)
+    }
+
+    suspend fun removeBot(id: String) {
+        writeBots(effectiveBots(current()).filter { it.id != id })
+    }
     suspend fun setAllowAnyone(v: Boolean) = context.dataStore.edit { it[Keys.ALLOW_ANYONE] = v }
     suspend fun setAllowedUsers(v: Set<String>) =
         context.dataStore.edit { it[Keys.USERS] = v.joinToString(",") }
@@ -142,11 +194,21 @@ class SettingsRepo(private val context: Context) {
             if (id !in cur) p[Keys.USERS] = (cur + id).joinToString(",")
         }
     }
-    suspend fun setIntervalHours(v: Int) = context.dataStore.edit { it[Keys.INTERVAL] = v.coerceIn(1, 72) }
+    suspend fun setIntervalHours(v: Int) {
+        val h = v.coerceIn(1, 72)
+        context.dataStore.edit { it[Keys.INTERVAL] = h }
+        syncPrimary { it.copy(intervalHours = h) }
+    }
     suspend fun setCaption(v: String) = context.dataStore.edit { it[Keys.CAPTION] = v }
     suspend fun setAutoPost(v: Boolean) = context.dataStore.edit { it[Keys.AUTO_POST] = v }
-    suspend fun setNextPostAt(v: Long) = context.dataStore.edit { it[Keys.NEXT_POST_AT] = v }
-    suspend fun setLastChatId(v: Long) = context.dataStore.edit { it[Keys.LAST_CHAT_ID] = v }
+    suspend fun setNextPostAt(v: Long) {
+        context.dataStore.edit { it[Keys.NEXT_POST_AT] = v }
+        syncPrimary { it.copy(nextPostAt = v) }
+    }
+    suspend fun setLastChatId(v: Long) {
+        context.dataStore.edit { it[Keys.LAST_CHAT_ID] = v }
+        syncPrimary { it.copy(lastChatId = v) }
+    }
     suspend fun setWarmupSec(v: Int) = context.dataStore.edit { it[Keys.WARMUP] = v.coerceIn(1, 20) }
     suspend fun setIgOpenWaitSec(v: Int) = context.dataStore.edit { it[Keys.IG_OPEN_WAIT] = v.coerceIn(10, 90) }
     suspend fun setNextWaitSec(v: Int) = context.dataStore.edit { it[Keys.NEXT_WAIT] = v.coerceIn(30, 180) }
@@ -169,7 +231,10 @@ class SettingsRepo(private val context: Context) {
     suspend fun setBatteryAlertPct(v: Int) = context.dataStore.edit { it[Keys.BATTERY_ALERT] = v.coerceIn(0, 50) }
     suspend fun setAutoDeleteDays(v: Int) = context.dataStore.edit { it[Keys.AUTO_DELETE_DAYS] = v.coerceIn(0, 30) }
     suspend fun setWatchFolderUri(v: String) = context.dataStore.edit { it[Keys.WATCH_FOLDER] = v }
-    suspend fun setTargets(csv: String) = context.dataStore.edit { it[Keys.TARGETS] = csv }
+    suspend fun setTargets(csv: String) {
+        context.dataStore.edit { it[Keys.TARGETS] = csv }
+        syncPrimary { it.copy(targets = csv) }
+    }
     suspend fun setFlows(json: String) = context.dataStore.edit { it[Keys.FLOWS] = json }
 
     /** Choose built-in automation or the recorded flow for one app (IG/FB). */
@@ -274,6 +339,69 @@ class SettingsRepo(private val context: Context) {
         fun parseTargets(csv: String): List<String> =
             csv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
                 .ifEmpty { listOf(INSTAGRAM) }.distinct()
+
+        // ---- Multi-bot helpers ------------------------------------------
+
+        /** All configured bots in serial order. Legacy single-bot setups
+         *  surface as one synthetic bot "b0" so nothing breaks on upgrade. */
+        fun effectiveBots(s: AppSettings): List<BotConfig> {
+            val parsed = BotConfig.parseList(s.bots)
+            if (parsed.isNotEmpty()) return parsed.sortedWith(compareBy({ it.serial }, { it.id }))
+            if (s.botToken.isBlank()) return emptyList()
+            return listOf(
+                BotConfig(
+                    id = "b0", token = s.botToken, name = "Bot 1", serial = 1,
+                    intervalHours = s.intervalHours, targets = s.targets,
+                    nextPostAt = s.nextPostAt, lastChatId = s.lastChatId
+                )
+            )
+        }
+
+        fun primaryBot(s: AppSettings): BotConfig? = effectiveBots(s).firstOrNull()
+
+        /** The bot an item belongs to; unknown/legacy ids fall back to primary. */
+        fun botFor(s: AppSettings, botId: String): BotConfig? {
+            val bots = effectiveBots(s)
+            return bots.firstOrNull { it.id == botId } ?: bots.firstOrNull()
+        }
+
+        /** Whether [item] is part of [bot]'s queue. Items with a blank or
+         *  deleted bot id belong to the primary (lowest serial) bot. */
+        fun ownsItem(bot: BotConfig, item: QueueItem, bots: List<BotConfig>): Boolean {
+            val primaryId = bots.firstOrNull()?.id
+            if (item.botId.isBlank() || bots.none { it.id == item.botId })
+                return bot.id == primaryId
+            return item.botId == bot.id
+        }
+
+        // ---- Flow import / export ---------------------------------------
+
+        /** Portable text form of one app's recorded flow (paste into another app). */
+        fun flowToText(steps: List<com.reelpilot.app.util.FlowStep>): String {
+            val arr = org.json.JSONArray()
+            steps.forEach { s ->
+                if (s.isText) {
+                    arr.put(org.json.JSONObject().apply {
+                        put("t", 1); put("x", s.x.toDouble()); put("y", s.y.toDouble())
+                    })
+                } else {
+                    arr.put(org.json.JSONArray(listOf(s.x.toDouble(), s.y.toDouble())))
+                }
+            }
+            return arr.toString()
+        }
+
+        /** Parse exported flow text back into steps. Accepts the raw steps
+         *  array or an object with a "steps" array. Null when invalid/empty. */
+        fun parseFlowText(text: String): List<com.reelpilot.app.util.FlowStep>? {
+            val t = text.trim()
+            if (t.isBlank()) return null
+            val arrText = if (t.startsWith("[")) t else try {
+                org.json.JSONObject(t).optJSONArray("steps")?.toString() ?: return null
+            } catch (e: Exception) { return null }
+            val steps = parseFlows("{\"f\":$arrText}")["f"] ?: return null
+            return steps.ifEmpty { null }
+        }
 
         /** Effective prompt: user's custom one, or the sensible Bangla default. */
         fun effectivePrompt(s: AppSettings): String =

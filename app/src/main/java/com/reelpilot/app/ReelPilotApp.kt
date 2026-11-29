@@ -29,7 +29,7 @@ class ReelPilotApp : Application() {
             // previously it only started from the UI, so after an OEM kill
             // or reboot notifications were never retried.
             runCatching {
-                if (SettingsRepo.get(this@ReelPilotApp).current().botToken.isNotBlank()) {
+                if (SettingsRepo.effectiveBots(SettingsRepo.get(this@ReelPilotApp).current()).isNotEmpty()) {
                     TgPollService.start(this@ReelPilotApp)
                 }
             }

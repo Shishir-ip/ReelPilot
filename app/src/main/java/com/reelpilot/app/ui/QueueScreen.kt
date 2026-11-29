@@ -1,6 +1,7 @@
 package com.reelpilot.app.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.EditCalendar
@@ -18,6 +20,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -41,6 +44,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.reelpilot.app.data.AppDatabase
+import com.reelpilot.app.data.AppSettings
 import com.reelpilot.app.data.QueueItem
 import com.reelpilot.app.data.SettingsRepo
 import com.reelpilot.app.data.Status
@@ -67,6 +71,8 @@ private suspend fun addGalleryVideo(context: android.content.Context, uri: andro
     try {
         val s = SettingsRepo.get(context).current()
         val dao = AppDatabase.get(context).queueDao()
+        // Gallery videos join the primary (lowest serial) bot's queue.
+        val primary = SettingsRepo.primaryBot(s)
 
         val name = context.contentResolver.query(
             uri, arrayOf(android.provider.MediaStore.Video.Media.DISPLAY_NAME), null, null, null
@@ -87,10 +93,11 @@ private suspend fun addGalleryVideo(context: android.content.Context, uri: andro
             // Local videos post with their file name as the caption —
             // no AI generation (there is no link to fetch one from).
             caption = name.substringBeforeLast('.').ifBlank { name },
-            chatId = s.lastChatId,
+            chatId = primary?.lastChatId ?: s.lastChatId,
             status = Status.READY,
             progress = 100,
-            localUri = uri.toString()
+            localUri = uri.toString(),
+            botId = primary?.id ?: ""
         )
         dao.insert(item)
         QueueScheduler.reschedule(context)
@@ -98,9 +105,11 @@ private suspend fun addGalleryVideo(context: android.content.Context, uri: andro
 
         val pos = dao.activeItems().indexOfFirst { it.title == name } + 1
         val dur = if (durMs > 0) " (⏱ ${Format.duration(durMs)})" else ""
-        if (s.lastChatId > 0 && s.botToken.isNotBlank()) {
-            TelegramClient(s.botToken).sendMessage(
-                s.lastChatId,
+        val notifyToken = primary?.token ?: s.botToken
+        val notifyChat = primary?.lastChatId ?: s.lastChatId
+        if (notifyChat > 0 && notifyToken.isNotBlank()) {
+            TelegramClient(notifyToken).sendMessage(
+                notifyChat,
                 "📥 Queued (#$pos): $name$dur"
             )
         }
@@ -121,7 +130,7 @@ private suspend fun addGalleryVideo(context: android.content.Context, uri: andro
 private suspend fun reconstructQueue(context: android.content.Context, startAt: Long) {
     val dao = AppDatabase.get(context).queueDao()
     val s = SettingsRepo.get(context).current()
-    val intervalMs = s.intervalHours * 60 * 60 * 1000L
+    val bots = SettingsRepo.effectiveBots(s)
     val candidates = dao.activeItems()
         .filter { it.status in listOf(Status.READY, Status.POSTING, Status.FAILED) && !it.title.startsWith("[FLOW]") }
         .sortedBy { it.createdAt }
@@ -129,37 +138,52 @@ private suspend fun reconstructQueue(context: android.content.Context, startAt: 
         AppLog.log("QUEUE", "Reconstruct: nothing to rebuild")
         return
     }
+    // Each bot's videos rebuild on that bot's own interval, oldest first,
+    // all starting from the chosen date+time.
+    val groups: List<Pair<com.reelpilot.app.data.BotConfig?, List<QueueItem>>> =
+        if (bots.isEmpty()) listOf(null to candidates)
+        else bots.map { b -> b to candidates.filter { SettingsRepo.ownsItem(b, it, bots) } }
+            .filter { it.second.isNotEmpty() }
     var redownloads = 0
-    candidates.forEachIndexed { i, item ->
-        val slot = startAt + i * intervalMs
-        if (item.status == Status.FAILED && item.localUri == null) {
-            // Download never finished — fetch the video again, keep its slot.
-            dao.requeue(item.id)
-            dao.setPostAt(item.id, slot)
-            androidx.work.WorkManager.getInstance(context).enqueueUniqueWork(
-                "reelpilot_dl",
-                androidx.work.ExistingWorkPolicy.APPEND_OR_REPLACE,
-                androidx.work.OneTimeWorkRequestBuilder<DownloadWorker>()
-                    .setInputData(androidx.work.workDataOf("itemId" to item.id))
-                    .build()
-            )
-            redownloads++
+    for ((bot, group) in groups) {
+        val intervalMs = (bot?.intervalHours ?: s.intervalHours) * 60 * 60 * 1000L
+        group.forEachIndexed { i, item ->
+            val slot = startAt + i * intervalMs
+            if (item.status == Status.FAILED && item.localUri == null) {
+                // Download never finished — fetch the video again, keep its slot.
+                dao.requeue(item.id)
+                dao.setPostAt(item.id, slot)
+                androidx.work.WorkManager.getInstance(context).enqueueUniqueWork(
+                    "reelpilot_dl",
+                    androidx.work.ExistingWorkPolicy.APPEND_OR_REPLACE,
+                    androidx.work.OneTimeWorkRequestBuilder<DownloadWorker>()
+                        .setInputData(androidx.work.workDataOf("itemId" to item.id))
+                        .build()
+                )
+                redownloads++
+            } else {
+                dao.reconstructItem(item.id, slot)
+            }
+        }
+        // New downloads after this rebuild flow after the last rebuilt slot.
+        val nextAt = startAt + group.size * intervalMs
+        if (bot == null || bot.id.isBlank()) {
+            SettingsRepo.get(context).setNextPostAt(nextAt)
         } else {
-            dao.reconstructItem(item.id, slot)
+            val fresh = SettingsRepo.botFor(SettingsRepo.get(context).current(), bot.id) ?: bot
+            SettingsRepo.get(context).updateBot(fresh.copy(nextPostAt = nextAt))
         }
     }
-    // New downloads after this rebuild flow after the last rebuilt slot.
-    SettingsRepo.get(context).setNextPostAt(startAt + candidates.size * intervalMs)
     PostWorker.scheduleOneTime(context)
     val first = SimpleDateFormat("EEE, MMM d HH:mm", Locale.getDefault()).format(Date(startAt))
-    AppLog.log("QUEUE", "Reconstructed ${candidates.size} video(s) from $first (every ${s.intervalHours}h)")
-    if (s.lastChatId > 0 && s.botToken.isNotBlank()) {
-        NotifyOutbox.enqueue(
-            context, s.lastChatId,
-            "🛠 Queue reconstructed: ${candidates.size} video(s)\n▶️ First: $first\n⏰ Then every ${s.intervalHours}h (oldest video first)\n🔄 App-post progress reset — each video posts to all selected apps again." +
-                if (redownloads > 0) "\n⬇️ $redownloads failed download(s) will re-download first." else ""
-        )
-    }
+    AppLog.log("QUEUE", "Reconstructed ${candidates.size} video(s) from $first")
+    val primary = SettingsRepo.primaryBot(s)
+    NotifyOutbox.enqueue(
+        context, primary?.lastChatId ?: s.lastChatId,
+        "🛠 Queue reconstructed: ${candidates.size} video(s)\n▶️ First: $first\n⏰ Each bot follows its own interval (oldest video first)\n🔄 App-post progress reset — each video posts to all its bot's selected apps again." +
+            if (redownloads > 0) "\n⬇️ $redownloads failed download(s) will re-download first." else "",
+        primary?.id ?: ""
+    )
 }
 
 private fun statusColor(status: String): Color = when (status) {
@@ -190,6 +214,9 @@ fun QueueScreen() {
     val scope = rememberCoroutineScope()
     val dao = remember { AppDatabase.get(context).queueDao() }
     val items by dao.all().collectAsState(initial = emptyList())
+    val settings by SettingsRepo.get(context).flow.collectAsState(initial = AppSettings())
+    val bots = SettingsRepo.effectiveBots(settings)
+    var botFilter by remember { mutableStateOf<String?>(null) }
 
     var editItem by remember { mutableStateOf<QueueItem?>(null) }
     var retryItem by remember { mutableStateOf<QueueItem?>(null) }
@@ -221,7 +248,36 @@ fun QueueScreen() {
             }) { Text("Clear posted") }
         }
 
-        if (items.isEmpty()) {
+        // With several bots, filter the list by bot queue.
+        if (bots.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(16.dp, 0.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = botFilter == null,
+                    onClick = { botFilter = null },
+                    label = { Text("All") }
+                )
+                bots.forEach { b ->
+                    FilterChip(
+                        selected = botFilter == b.id,
+                        onClick = { botFilter = b.id },
+                        label = { Text("#${b.serial} ${b.label()}") }
+                    )
+                }
+            }
+        }
+
+        val shown = if (botFilter == null) items else {
+            val b = bots.firstOrNull { it.id == botFilter }
+            if (b == null) items else items.filter { SettingsRepo.ownsItem(b, it, bots) }
+        }
+
+        if (shown.isEmpty()) {
             Column(
                 Modifier.fillMaxSize().padding(32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -240,9 +296,12 @@ fun QueueScreen() {
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp, 0.dp, 16.dp, 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(items, key = { it.id }) { item ->
+                items(shown, key = { it.id }) { item ->
                     QueueCard(
                         item = item,
+                        botLabel = if (bots.size > 1)
+                            bots.firstOrNull { SettingsRepo.ownsItem(it, item, bots) }?.label()
+                        else null,
                         onRetry = { retryItem = item },
                         onDelete = {
                             scope.launch {
@@ -420,6 +479,7 @@ private fun DateTimeDialog(
 @Composable
 private fun QueueCard(
     item: QueueItem,
+    botLabel: String?,
     onRetry: () -> Unit,
     onDelete: () -> Unit,
     onEditTime: () -> Unit,
@@ -436,11 +496,20 @@ private fun QueueCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Text(
-                    item.status,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = statusColor(item.status)
-                )
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        item.status,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusColor(item.status)
+                    )
+                    if (botLabel != null) {
+                        Text(
+                            "🤖 $botLabel",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
             }
 
             // Caption that will post with this video (tap to expand).

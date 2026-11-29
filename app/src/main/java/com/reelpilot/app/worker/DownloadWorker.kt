@@ -67,7 +67,8 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
                 "\n💡 Prefer a set time? Reply /time $pos HH:MM — later videos follow the interval from it."
             } else ""
             val s = SettingsRepo.get(applicationContext).current()
-            TelegramClient(s.botToken).sendMessage(
+            val client = TelegramClient(SettingsRepo.botFor(s, item.botId)?.token ?: s.botToken)
+            client.sendMessage(
                 item.chatId,
                 "✅ Downloaded: ${item.title}\n⏰ Will post at: $whenText$durText$hint"
             )
@@ -80,7 +81,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
                 PostWorker.scheduleOneTime(applicationContext, forceNow = true)
             } else if (item.title.startsWith("[FLOW]")) {
                 // Recording material — never posted.
-                TelegramClient(s.botToken).sendMessage(
+                client.sendMessage(
                     item.chatId,
                     "🎬 Video ready for flow recording.\nOpen ReelPilot → Settings → Manual flow → pick it from the gallery → Start recorder."
                 )
@@ -90,7 +91,8 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
         } catch (e: Exception) {
             AppLog.log("DL", "Failed: ${e.message}")
             dao.markFailed(id, e.message?.take(300))
-            TelegramClient(SettingsRepo.get(applicationContext).current().botToken)
+            val s = SettingsRepo.get(applicationContext).current()
+            TelegramClient(SettingsRepo.botFor(s, item.botId)?.token ?: s.botToken)
                 .sendMessage(item.chatId, "❌ Download failed: ${e.message?.take(200)}")
         }
         return Result.success()
@@ -117,7 +119,8 @@ class DownloadWorker(context: Context, params: WorkerParameters) :
 
     private suspend fun downloadTelegramFile(item: QueueItem): String {
         val s = SettingsRepo.get(applicationContext).current()
-        val client = TelegramClient(s.botToken)
+        // The file id belongs to the bot that received it — use that token.
+        val client = TelegramClient(SettingsRepo.botFor(s, item.botId)?.token ?: s.botToken)
         val url = client.fileUrl(item.url)
         val tmp = File(applicationContext.cacheDir, "tg_${item.id}.mp4")
         client.downloadFile(url, tmp)

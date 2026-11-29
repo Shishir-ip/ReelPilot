@@ -103,7 +103,7 @@ fun DashboardScreen(onOpenSettings: () -> Unit) {
                         onCheckedChange = { on ->
                             scope.launch {
                                 SettingsRepo.get(context).setAutoPost(on)
-                                if (on && settings.botToken.isNotBlank()) TgPollService.start(context)
+                                if (on && SettingsRepo.effectiveBots(settings).isNotEmpty()) TgPollService.start(context)
                             }
                         }
                     )
@@ -126,10 +126,10 @@ fun DashboardScreen(onOpenSettings: () -> Unit) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Setup", style = MaterialTheme.typography.titleMedium)
                 CheckRow(
-                    ok = settings.botToken.isNotBlank(),
+                    ok = SettingsRepo.effectiveBots(settings).isNotEmpty(),
                     icon = Icons.Rounded.Key,
                     title = "Telegram bot token",
-                    hint = if (settings.botToken.isBlank()) "Add it in Settings" else "Configured"
+                    hint = if (SettingsRepo.effectiveBots(settings).isEmpty()) "Add it in Settings" else "Configured"
                 ) { onOpenSettings() }
 
                 CheckRow(

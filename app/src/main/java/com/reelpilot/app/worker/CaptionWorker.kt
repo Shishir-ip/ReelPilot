@@ -190,7 +190,8 @@ object CaptionGenerator {
                 runCatching {
                     com.reelpilot.app.telegram.NotifyOutbox.enqueue(
                         ctx, item.chatId,
-                        "✍️ Caption generated ($label): ${item.title.take(60)}\n\n$caption"
+                        "✍️ Caption generated ($label): ${item.title.take(60)}\n\n$caption",
+                        item.botId
                     )
                 }
                 return@withContext
@@ -202,7 +203,8 @@ object CaptionGenerator {
         runCatching {
             com.reelpilot.app.telegram.NotifyOutbox.enqueue(
                 ctx, item.chatId,
-                "⚠️ Caption generation failed on all enabled methods: ${item.title.take(60)}\nThe video will post with its own/default caption."
+                "⚠️ Caption generation failed on all enabled methods: ${item.title.take(60)}\nThe video will post with its own/default caption.",
+                item.botId
             )
         }
         AppLog.log("CAP", "All methods failed — using default caption")

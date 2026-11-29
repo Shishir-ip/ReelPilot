@@ -99,9 +99,21 @@ class PostWorker(context: Context, params: WorkerParameters) :
          */
         suspend fun runCheck(ctx: Context, forceNow: Boolean) {
             if (!busy.compareAndSet(false, true)) return
+            var followUp = false
             try {
                 val settings = SettingsRepo.get(ctx).current()
                 val dao = AppDatabase.get(ctx).queueDao()
+                val configuredBots = SettingsRepo.effectiveBots(settings)
+                // No bots configured yet: one implicit queue using the legacy
+                // settings, so gallery videos still post before a bot is set up.
+                val bots = configuredBots.ifEmpty {
+                    listOf(
+                        com.reelpilot.app.data.BotConfig(
+                            id = "", token = "", intervalHours = settings.intervalHours,
+                            targets = settings.targets, nextPostAt = settings.nextPostAt
+                        )
+                    )
+                }
 
                 // We hold the busy lock, so nothing is legitimately posting
                 // right now. Any POSTING row is left over from an attempt
@@ -118,7 +130,7 @@ class PostWorker(context: Context, params: WorkerParameters) :
                 // Revive the always-on poller if the OEM killed it — it is also
                 // the retry loop for pending post-result notifications. Then
                 // deliver anything still waiting in the outbox right now.
-                if (settings.botToken.isNotBlank()) {
+                if (configuredBots.isNotEmpty()) {
                     runCatching { com.reelpilot.app.telegram.TgPollService.start(ctx) }
                     runCatching { NotifyOutbox.flush(ctx) }
                 }
@@ -129,14 +141,32 @@ class PostWorker(context: Context, params: WorkerParameters) :
                 }
 
                 // Assign slots to any newly downloaded items, then pick the
-                // one whose scheduled time has arrived.
+                // one whose scheduled time has arrived. Bots run in SERIAL
+                // order: the lowest-serial bot with a due video wins. If two
+                // bots' times clash, the first one posts to all its apps and
+                // the other follows immediately after — nothing breaks.
                 QueueScheduler.reschedule(ctx)
                 val now = System.currentTimeMillis()
-                val picked = dao.dueReady(now)
-                    ?: (if (forceNow) dao.oldestWithStatus(Status.READY) else null)
-                if (picked == null) {
-                    val next = dao.activeItems()
-                        .filter { it.status == Status.READY && it.postAt > 0 }
+                val readyAll = dao.byStatus(Status.READY)
+                var picked: com.reelpilot.app.data.QueueItem? = null
+                var pickedBot: com.reelpilot.app.data.BotConfig? = null
+                for (bot in bots) {
+                    val due = readyAll
+                        .filter { SettingsRepo.ownsItem(bot, it, bots) && it.postAt in 1..now }
+                        .minByOrNull { it.postAt }
+                    if (due != null) { picked = due; pickedBot = bot; break }
+                }
+                if (picked == null && forceNow) {
+                    for (bot in bots) {
+                        val first = readyAll
+                            .filter { SettingsRepo.ownsItem(bot, it, bots) && !it.title.startsWith("[FLOW]") }
+                            .minByOrNull { it.createdAt }
+                        if (first != null) { picked = first; pickedBot = bot; break }
+                    }
+                }
+                if (picked == null || pickedBot == null) {
+                    val next = readyAll
+                        .filter { it.postAt > 0 }
                         .minOfOrNull { it.postAt }
                     AppLog.log(
                         "POST",
@@ -145,6 +175,7 @@ class PostWorker(context: Context, params: WorkerParameters) :
                     )
                     return
                 }
+                val bot = pickedBot
                 var item: com.reelpilot.app.data.QueueItem = picked
 
                 // The AI caption may still be generating — wait for it (bounded).
@@ -163,16 +194,16 @@ class PostWorker(context: Context, params: WorkerParameters) :
                     return
                 }
 
-                // Multi-target: post this video to every selected app, one
-                // after another. Progress is stored on the item so a retry
-                // resumes with the remaining apps.
-                val targets = SettingsRepo.parseTargets(settings.targets)
+                // Multi-target: post this video to every app selected FOR ITS
+                // BOT, one after another. Progress is stored on the item so a
+                // retry resumes with the remaining apps.
+                val targets = SettingsRepo.parseTargets(bot.targets)
                 val done = item.doneTargets.split(',').filter { it.isNotBlank() }.toMutableList()
                 val pending = targets.filter { it !in done }
                 if (pending.isEmpty()) {
                     // Everything already posted (e.g. targets changed mid-way).
                     dao.markPosted(item.id, System.currentTimeMillis())
-                    NotifyOutbox.enqueue(ctx, item.chatId, "✅ Already posted to all apps: ${item.title}")
+                    NotifyOutbox.enqueue(ctx, item.chatId, "✅ Already posted to all apps: ${item.title}", item.botId)
                     return
                 }
 
@@ -188,7 +219,8 @@ class PostWorker(context: Context, params: WorkerParameters) :
                         NotifyOutbox.enqueue(
                             ctx,
                             item.chatId,
-                            "⚠️ $label is not installed on this phone — skipping it and continuing with the other apps.\nInstall it (and log in once), then tap ↻ Retry on this item."
+                            "⚠️ $label is not installed on this phone — skipping it and continuing with the other apps.\nInstall it (and log in once), then tap ↻ Retry on this item.",
+                            item.botId
                         )
                         continue
                     }
@@ -202,7 +234,8 @@ class PostWorker(context: Context, params: WorkerParameters) :
                         NotifyOutbox.enqueue(
                             ctx,
                             item.chatId,
-                            "⚠️ No recorded flow for $label — skipping it and continuing with the other apps.\nOpen ReelPilot → Settings → Post to apps → record a flow for it, then retry."
+                            "⚠️ No recorded flow for $label — skipping it and continuing with the other apps.\nOpen ReelPilot → Settings → Post to apps → record a flow for it, then retry.",
+                            item.botId
                         )
                         continue
                     }
@@ -231,7 +264,8 @@ class PostWorker(context: Context, params: WorkerParameters) :
                         NotifyOutbox.enqueue(
                             ctx,
                             item.chatId,
-                            "⚠️ Posting to $label was interrupted (screen closed or app killed) — skipping it and continuing with the other apps.\nTap ↻ Retry later to try it again."
+                            "⚠️ Posting to $label was interrupted (screen closed or app killed) — skipping it and continuing with the other apps.\nTap ↻ Retry later to try it again.",
+                            item.botId
                         )
                         AppLog.log("POST", "Timed out waiting for $label result — skipping, lock stays held until all apps are tried")
                         continue
@@ -242,22 +276,29 @@ class PostWorker(context: Context, params: WorkerParameters) :
                     if (ok) {
                         done.add(pkg)
                         dao.setDoneTargets(item.id, done.joinToString(","))
-                        NotifyOutbox.enqueue(ctx, item.chatId, "🚀 Posted to $label: ${item.title}")
+                        NotifyOutbox.enqueue(ctx, item.chatId, "🚀 Posted to $label: ${item.title}", item.botId)
                     } else {
                         failures.add("$label: ${msg.take(120)}")
                         NotifyOutbox.enqueue(
                             ctx,
                             item.chatId,
-                            "⚠️ Posting to $label failed: $msg\nSkipping it and continuing with the remaining apps."
+                            "⚠️ Posting to $label failed: $msg\nSkipping it and continuing with the remaining apps.",
+                            item.botId
                         )
                     }
                     // Let the previous app settle before opening the next one.
                     kotlinx.coroutines.delay(3000)
                 }
 
-                // Advance the schedule so failures don't retry in a tight loop.
-                val nextAt = System.currentTimeMillis() + settings.intervalHours * 60 * 60 * 1000L
-                SettingsRepo.get(ctx).setNextPostAt(nextAt)
+                // Advance THIS bot's schedule so failures don't retry in a
+                // tight loop. Other bots' timelines are untouched.
+                val nextAt = System.currentTimeMillis() + bot.intervalHours * 60 * 60 * 1000L
+                if (bot.id.isBlank()) {
+                    SettingsRepo.get(ctx).setNextPostAt(nextAt)
+                } else {
+                    val freshBot = SettingsRepo.botFor(SettingsRepo.get(ctx).current(), bot.id) ?: bot
+                    SettingsRepo.get(ctx).updateBot(freshBot.copy(nextPostAt = nextAt))
+                }
                 if (failures.isEmpty()) {
                     // All targets done — the item is fully posted.
                     dao.markPosted(item.id, System.currentTimeMillis())
@@ -265,7 +306,8 @@ class PostWorker(context: Context, params: WorkerParameters) :
                     NotifyOutbox.enqueue(
                         ctx,
                         item.chatId,
-                        "✅ Posted to all ${done.size} app(s): ${item.title}\n⏰ Next reel at $hhmm"
+                        "✅ Posted to all ${done.size} app(s): ${item.title}\n⏰ Next reel at $hhmm",
+                        item.botId
                     )
                 } else {
                     // Some apps failed — keep the successes, mark the item
@@ -274,11 +316,15 @@ class PostWorker(context: Context, params: WorkerParameters) :
                     NotifyOutbox.enqueue(
                         ctx,
                         item.chatId,
-                        "⚠️ Posted to ${done.size}/${targets.size} app(s): ${item.title}\nFailed: ${failures.joinToString("; ")}\nTap ↻ Retry in the app Queue — it retries only the failed apps."
+                        "⚠️ Posted to ${done.size}/${targets.size} app(s): ${item.title}\nFailed: ${failures.joinToString("; ")}\nTap ↻ Retry in the app Queue — it retries only the failed apps.",
+                        item.botId
                     )
                 }
                 // Re-slot the remaining queue after this post.
                 QueueScheduler.reschedule(ctx)
+                // More videos already due (e.g. another bot's clashing slot)?
+                // Run the next check right away instead of waiting 15 minutes.
+                followUp = dao.byStatus(Status.READY).any { it.postAt in 1..System.currentTimeMillis() }
             } finally {
                 busy.set(false)
                 // Last-chance delivery of this check's result messages in case
@@ -288,6 +334,7 @@ class PostWorker(context: Context, params: WorkerParameters) :
                 // cancel it when nothing is waiting). Due-but-skipped items
                 // are retried by the 15-minute sweep, not a tight alarm loop.
                 runCatching { PostAlarm.schedule(ctx) }
+                if (followUp) runCatching { scheduleOneTime(ctx) }
             }
         }
 

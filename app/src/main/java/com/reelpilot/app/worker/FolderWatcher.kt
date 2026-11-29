@@ -37,6 +37,8 @@ object FolderWatcher {
             val seen = (prefs.getStringSet("seen", emptySet()) ?: emptySet()).toMutableSet()
 
             val dao = AppDatabase.get(ctx).queueDao()
+            // Folder videos join the primary (lowest serial) bot's queue.
+            val primary = SettingsRepo.primaryBot(settings)
             var added = 0
             val names = mutableListOf<String>()
 
@@ -69,10 +71,11 @@ object FolderWatcher {
                         title = name,
                         // Local videos post with their file name as the caption.
                         caption = name.substringBeforeLast('.').ifBlank { name },
-                        chatId = settings.lastChatId,
+                        chatId = primary?.lastChatId ?: settings.lastChatId,
                         status = Status.READY,
                         progress = 100,
-                        localUri = localUri
+                        localUri = localUri,
+                        botId = primary?.id ?: ""
                     ))
                     names.add("$name${if (durMs > 0) " (${Format.duration(durMs)})" else ""}")
                     added++
@@ -87,8 +90,8 @@ object FolderWatcher {
                 QueueScheduler.reschedule(ctx)
                 PostWorker.scheduleOneTime(ctx)
                 val list = names.take(5).joinToString("\n") { "• $it" }
-                TelegramClient(settings.botToken).sendMessage(
-                    settings.lastChatId,
+                TelegramClient(primary?.token ?: settings.botToken).sendMessage(
+                    primary?.lastChatId ?: settings.lastChatId,
                     "📂 $added new video${if (added > 1) "s" else ""} added from watched folder:\n$list"
                 )
                 AppLog.log("WATCH", "Auto-queued $added video(s) from watched folder")

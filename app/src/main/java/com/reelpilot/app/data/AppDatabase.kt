@@ -40,7 +40,8 @@ data class QueueItem(
     val generatedCaption: String = "",  // AI caption from SocialKit (link videos)
     val captionStatus: String = "",     // "", "pending", "done", "failed", "skipped"
     val error: String? = null,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val botId: String = ""              // which bot's queue this belongs to ("" = primary)
 )
 
 @Dao
@@ -159,7 +160,7 @@ interface QueueDao {
     suspend fun resetStalePosting(): Int
 }
 
-@Database(entities = [QueueItem::class], version = 5, exportSchema = false)
+@Database(entities = [QueueItem::class], version = 6, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun queueDao(): QueueDao
 
@@ -192,6 +193,12 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_5_6 = object : androidx.room.migration.Migration(5, 6) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE queue ADD COLUMN botId TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun get(context: Context): AppDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -199,7 +206,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "reelpilot.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .build().also { instance = it }
             }
     }

@@ -9,9 +9,12 @@ import com.reelpilot.app.util.AppLog
 /**
  * Assigns an upload slot to every downloaded (READY) video.
  *
+ * Each bot has its OWN timeline: its interval and its next-post clock.
  * Slots follow the interval: 9:00 → 11:00 → 13:00 … Videos with a manually
  * set time keep it, and automatic slots flow around them. Deleting an item
  * and calling [reschedule] again shifts the later ones up automatically.
+ * Timelines of different bots may overlap — the posting engine resolves
+ * clashes by bot serial, so nothing breaks.
  */
 object QueueScheduler {
 
@@ -19,16 +22,34 @@ object QueueScheduler {
         val ctx = context.applicationContext
         val dao = AppDatabase.get(ctx).queueDao()
         val settings = SettingsRepo.get(ctx).current()
-        val intervalMs = settings.intervalHours * 60 * 60 * 1000L
 
         // [FLOW] items are recording material only — they never get a slot.
-        val ready = dao.byStatus(Status.READY)
+        val allReady = dao.byStatus(Status.READY)
             .filter { !it.title.startsWith("[FLOW]") }
-            .sortedBy { it.createdAt }
-        if (ready.isEmpty()) return
+        if (allReady.isEmpty()) return
 
-        var slot = maxOf(settings.nextPostAt, System.currentTimeMillis())
-        for (item in ready) {
+        val bots = SettingsRepo.effectiveBots(settings)
+        if (bots.isEmpty()) {
+            // No bot configured yet — one legacy timeline for everything.
+            layout(dao, allReady, settings.intervalHours, settings.nextPostAt)
+            return
+        }
+        for (bot in bots) {
+            val ready = allReady.filter { SettingsRepo.ownsItem(bot, it, bots) }
+            if (ready.isEmpty()) continue
+            layout(dao, ready, bot.intervalHours, bot.nextPostAt)
+        }
+    }
+
+    private suspend fun layout(
+        dao: com.reelpilot.app.data.QueueDao,
+        ready: List<com.reelpilot.app.data.QueueItem>,
+        intervalHours: Int,
+        nextPostAt: Long
+    ) {
+        val intervalMs = intervalHours * 60 * 60 * 1000L
+        var slot = maxOf(nextPostAt, System.currentTimeMillis())
+        for (item in ready.sortedBy { it.createdAt }) {
             if (item.postAt > 0) {
                 // Manually pinned time: keep it, next automatic slot flows after it.
                 slot = maxOf(slot, item.postAt + intervalMs)

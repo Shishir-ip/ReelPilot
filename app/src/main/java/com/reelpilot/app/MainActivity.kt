@@ -42,7 +42,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         requestRuntimePermissions()
         lifecycleScope.launch {
-            if (SettingsRepo.get(this@MainActivity).current().botToken.isNotBlank()) {
+            if (SettingsRepo.effectiveBots(SettingsRepo.get(this@MainActivity).current()).isNotEmpty()) {
                 TgPollService.start(this@MainActivity)
             }
         }

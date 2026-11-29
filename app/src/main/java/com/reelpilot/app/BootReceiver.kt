@@ -19,7 +19,10 @@ class BootReceiver : BroadcastReceiver() {
             val pending = goAsync()
             kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                 try {
-                    if (com.reelpilot.app.data.SettingsRepo.get(context).current().botToken.isNotBlank()) {
+                    if (com.reelpilot.app.data.SettingsRepo.effectiveBots(
+                            com.reelpilot.app.data.SettingsRepo.get(context).current()
+                        ).isNotEmpty()
+                    ) {
                         com.reelpilot.app.telegram.TgPollService.start(context)
                     }
                 } catch (e: Exception) {

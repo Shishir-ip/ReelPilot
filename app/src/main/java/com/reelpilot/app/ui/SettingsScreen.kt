@@ -60,7 +60,6 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
     val snackbar = remember { SnackbarHostState() }
     val settings by SettingsRepo.get(context).flow.collectAsState(initial = AppSettings())
 
-    var token by remember(settings.botToken) { mutableStateOf(settings.botToken) }
     var caption by remember(settings.caption) { mutableStateOf(settings.caption) }
     var interval by remember(settings.intervalHours) { mutableStateOf(settings.intervalHours) }
     var anyone by remember(settings.allowAnyone) { mutableStateOf(settings.allowAnyone) }
@@ -79,14 +78,7 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
 
         UpdateCard()
 
-        OutlinedTextField(
-            value = token,
-            onValueChange = { token = it },
-            label = { Text("Telegram bot token") },
-            placeholder = { Text("123456:ABC-DEF…  from @BotFather") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
+        BotsCard(::toast)
 
         OutlinedTextField(
             value = caption,
@@ -118,7 +110,8 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
                         scope.launch {
                             val s = SettingsRepo.get(context).current()
                             if (testLink.isBlank()) { toast("Paste a link first"); return@launch }
-                            if (s.botToken.isBlank()) { toast("Save your bot token first"); return@launch }
+                            val primary = SettingsRepo.primaryBot(s)
+                            if (primary == null) { toast("Add a bot first"); return@launch }
                             val dao = AppDatabase.get(context).queueDao()
                             val id = dao.insert(
                                 QueueItem(
@@ -126,7 +119,8 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
                                     url = testLink.trim(),
                                     title = "[TEST] ${testLink.trim().take(60)}",
                                     caption = "Test post from ReelPilot 🤖",
-                                    chatId = s.lastChatId
+                                    chatId = primary.lastChatId,
+                                    botId = primary.id
                                 )
                             )
                             WorkManager.getInstance(context).enqueue(
@@ -139,7 +133,7 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = settings.botToken.isNotBlank()
+                    enabled = SettingsRepo.effectiveBots(settings).isNotEmpty()
                 ) { Text("▶ Test download & post now") }
             }
         }
@@ -147,9 +141,9 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
         // ---- Interval
         Card {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Posting interval", style = MaterialTheme.typography.titleMedium)
+                Text("Posting interval (primary bot)", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "One reel is posted every $interval hour${if (interval > 1) "s" else ""}",
+                    "Bot #1 posts every $interval hour${if (interval > 1) "s" else ""}. Other bots have their own interval — set it in their Edit dialog in the Bots card above.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -412,6 +406,101 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
                         Text("🗑 Delete recorded flow for " + com.reelpilot.app.worker.PostWorker.appLabel(context, delTarget), maxLines = 1)
                     }
                 }
+
+                // ---- Flow export / import (portable text) ----
+                var showExport by remember { mutableStateOf(false) }
+                var showImport by remember { mutableStateOf(false) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = { showExport = true },
+                        enabled = delTarget != null && SettingsRepo.hasRecordedFlow(settings, delTarget),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("📤 Export flow", maxLines = 1) }
+                    OutlinedButton(
+                        onClick = {
+                            if (recordTarget == null) toast("Select which app to import for first")
+                            else showImport = true
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("📥 Import flow", maxLines = 1) }
+                }
+                Text(
+                    "Export a recorded flow as text and paste it into another app's Import — the same taps then work for that app too.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (showExport && delTarget != null) {
+                    val steps = SettingsRepo.parseFlows(settings.flows)[delTarget]
+                        ?: SettingsRepo.parseFlowText(settings.manualSteps)
+                    val exportText = steps?.let { SettingsRepo.flowToText(it) } ?: ""
+                    AlertDialog(
+                        onDismissRequest = { showExport = false },
+                        title = { Text("Export flow — " + com.reelpilot.app.worker.PostWorker.appLabel(context, delTarget)) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    "Copy this text, then use Import flow on the other app:",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                OutlinedTextField(
+                                    value = exportText,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    minLines = 4
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                    as android.content.ClipboardManager
+                                cm.setPrimaryClip(android.content.ClipData.newPlainText("ReelPilot flow", exportText))
+                                toast("Flow text copied ✓")
+                                showExport = false
+                            }) { Text("Copy") }
+                        },
+                        dismissButton = { TextButton(onClick = { showExport = false }) { Text("Close") } }
+                    )
+                }
+                val impTarget = recordTarget
+                if (showImport && impTarget != null) {
+                    var importText by remember { mutableStateOf("") }
+                    AlertDialog(
+                        onDismissRequest = { showImport = false },
+                        title = { Text("Import flow — " + com.reelpilot.app.worker.PostWorker.appLabel(context, impTarget)) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    "Paste flow text exported from any app:",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                OutlinedTextField(
+                                    value = importText,
+                                    onValueChange = { importText = it },
+                                    placeholder = { Text("[[0.5,0.9],[0.5,0.2],…]") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    minLines = 4
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                val steps = SettingsRepo.parseFlowText(importText)
+                                if (steps == null) { toast("Invalid flow text — paste the exported steps"); return@TextButton }
+                                scope.launch {
+                                    val repo = SettingsRepo.get(context)
+                                    repo.setFlow(impTarget, steps)
+                                    if (SettingsRepo.hasBuiltIn(impTarget)) repo.setFlowMode(impTarget, "manual")
+                                    toast("Imported ${steps.size} step(s) ✓")
+                                }
+                                showImport = false
+                            }) { Text("Import") }
+                        },
+                        dismissButton = { TextButton(onClick = { showImport = false }) { Text("Cancel") } }
+                    )
+                }
+
                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f))
                 Text("Test a flow", style = MaterialTheme.typography.titleSmall)
                 var testCaption by remember {
@@ -655,11 +744,12 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
         Button(
             onClick = {
                 scope.launch {
-                    SettingsRepo.get(context).setBotToken(token)
                     SettingsRepo.get(context).setCaption(caption)
                     SettingsRepo.get(context).setIntervalHours(interval)
                     SettingsRepo.get(context).setAllowAnyone(anyone)
-                    if (token.isNotBlank()) TgPollService.start(context)
+                    if (SettingsRepo.effectiveBots(SettingsRepo.get(context).current()).isNotEmpty()) {
+                        TgPollService.start(context)
+                    }
                     // Interval changed → re-slot every waiting video.
                     QueueScheduler.reschedule(context)
                     com.reelpilot.app.worker.PostWorker.scheduleOneTime(context)
@@ -668,22 +758,6 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
             },
             modifier = Modifier.fillMaxWidth()
         ) { Text("Save settings") }
-
-        OutlinedButton(
-            onClick = {
-                scope.launch {
-                    try {
-                        val username = TelegramClient(token).validate()
-                        snackbar.showSnackbar("Bot @$username connected ✓")
-                        AppLog.log("TG", "Validated bot @$username")
-                    } catch (e: Exception) {
-                        snackbar.showSnackbar("Failed: ${e.message?.take(120)}")
-                    }
-                }
-            },
-            modifier = Modifier.fillMaxWidth(),
-            enabled = token.isNotBlank()
-        ) { Text("Test bot connection") }
 
         OutlinedButton(
             onClick = onOpenLogs,

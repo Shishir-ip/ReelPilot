@@ -1,0 +1,64 @@
+package com.reelpilot.app.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * One Telegram bot = one independent queue.
+ *
+ * Bots are processed in [serial] order: when two bots have videos due at the
+ * same time, the lower serial posts first (to all of its selected apps) and
+ * the other follows right after — a time clash never breaks anything.
+ * Each bot has its own target apps and posting interval; caption generation
+ * settings are shared by all bots.
+ */
+data class BotConfig(
+    val id: String,
+    val token: String,
+    val name: String = "",
+    val serial: Int = 1,
+    val intervalHours: Int = 2,
+    val targets: String = "com.instagram.android",
+    val nextPostAt: Long = 0L,
+    val lastChatId: Long = 0L
+) {
+    fun label(): String = name.ifBlank { "Bot $serial" }
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("token", token)
+        .put("name", name)
+        .put("serial", serial)
+        .put("interval", intervalHours)
+        .put("targets", targets)
+        .put("nextAt", nextPostAt)
+        .put("chat", lastChatId)
+
+    companion object {
+        fun fromJson(o: JSONObject): BotConfig = BotConfig(
+            id = o.optString("id", ""),
+            token = o.optString("token", ""),
+            name = o.optString("name", ""),
+            serial = o.optInt("serial", 1),
+            intervalHours = o.optInt("interval", 2).coerceIn(1, 72),
+            targets = o.optString("targets", "com.instagram.android"),
+            nextPostAt = o.optLong("nextAt", 0L),
+            lastChatId = o.optLong("chat", 0L)
+        )
+
+        fun parseList(json: String): List<BotConfig> = try {
+            val arr = JSONArray(json)
+            (0 until arr.length())
+                .map { fromJson(arr.getJSONObject(it)) }
+                .filter { it.id.isNotBlank() && it.token.isNotBlank() }
+        } catch (e: Exception) {
+            emptyList()
+        }
+
+        fun toJson(list: List<BotConfig>): String {
+            val arr = JSONArray()
+            list.forEach { arr.put(it.toJson()) }
+            return arr.toString()
+        }
+    }
+}

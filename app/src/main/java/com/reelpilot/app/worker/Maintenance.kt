@@ -38,13 +38,16 @@ object Maintenance {
     suspend fun checkBattery(context: Context) {
         val ctx = context.applicationContext
         val s = SettingsRepo.get(ctx).current()
-        if (s.batteryAlertPct <= 0 || s.lastChatId <= 0 || s.botToken.isBlank()) return
+        val primary = SettingsRepo.primaryBot(s)
+        val alertToken = primary?.token ?: s.botToken
+        val alertChat = primary?.lastChatId ?: s.lastChatId
+        if (s.batteryAlertPct <= 0 || alertChat <= 0 || alertToken.isBlank()) return
         val b = readBattery(ctx)
         val prefs = ctx.getSharedPreferences("maintenance", Context.MODE_PRIVATE)
         val alerted = prefs.getBoolean("battery_alerted", false)
         if (!b.charging && b.pct in 1..s.batteryAlertPct && !alerted) {
-            TelegramClient(s.botToken).sendMessage(
-                s.lastChatId,
+            TelegramClient(alertToken).sendMessage(
+                alertChat,
                 "🪫 Battery low: ${b.pct}%\nPlug the phone in to keep scheduled posts running. (Alert threshold: ${s.batteryAlertPct}% — change it in Settings.)"
             )
             prefs.edit().putBoolean("battery_alerted", true).apply()

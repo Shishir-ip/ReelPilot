@@ -22,24 +22,34 @@ object TelegramCommands {
         if (postAt <= System.currentTimeMillis() + 60_000) "now"
         else dayFmt.format(Date(postAt))
 
-    /** Returns true if the text was a bot command (and has been handled). */
-    suspend fun handle(context: Context, client: TelegramClient, chat: Long, text: String): Boolean {
+    /** Returns true if the text was a bot command (and has been handled).
+     *  Queue commands (/list, /remove, /time, …) apply to THIS bot's queue. */
+    suspend fun handle(
+        context: Context,
+        client: TelegramClient,
+        chat: Long,
+        text: String,
+        bot: com.reelpilot.app.data.BotConfig
+    ): Boolean {
         val trimmed = text.trim()
         if (!trimmed.startsWith("/")) return false
         val parts = trimmed.split(Regex("\\s+"))
         val dao = AppDatabase.get(context).queueDao()
         val settings = SettingsRepo.get(context).current()
+        val bots = SettingsRepo.effectiveBots(settings)
+        fun mine(items: List<com.reelpilot.app.data.QueueItem>) =
+            items.filter { SettingsRepo.ownsItem(bot, it, bots) }
 
         when (parts[0].lowercase().substringBefore("@")) {
             "/start", "/help" -> client.sendMessage(chat, HELP)
 
             "/list" -> {
-                val active = dao.activeItems()
+                val active = mine(dao.activeItems())
                 if (active.isEmpty()) {
                     client.sendMessage(chat, "📭 Queue is empty.\nSend a video link to add one.")
                     return true
                 }
-                val sb = StringBuilder("📋 Queue (${active.size}):\n\n")
+                val sb = StringBuilder("📋 Queue — ${bot.label()} (${active.size}):\n\n")
                 active.forEachIndexed { i, item ->
                     // Caption first (generated → sent text → title), then the
                     // upload time, then the link — one per line.
@@ -61,14 +71,15 @@ object TelegramCommands {
             }
 
             "/status" -> {
-                val active = dao.activeItems()
+                val active = mine(dao.activeItems())
                 val ready = active.filter { it.status == Status.READY }
                 val next = ready.minOfOrNull { it.postAt.takeIf { p -> p > 0 } ?: Long.MAX_VALUE }
-                val lastPosted = dao.byStatus(Status.POSTED).maxByOrNull { it.createdAt }
+                val lastPosted = mine(dao.byStatus(Status.POSTED)).maxByOrNull { it.createdAt }
                 val sb = StringBuilder()
-                sb.append("📊 ReelPilot status\n\n")
+                sb.append("📊 ReelPilot status — ${bot.label()} (serial ${bot.serial})\n\n")
                 sb.append("▶️ Auto-post: ${if (settings.autoPost) "ON" else "OFF"}\n")
-                sb.append("⏰ Interval: every ${settings.intervalHours}h\n")
+                sb.append("⏰ Interval: every ${bot.intervalHours}h\n")
+                sb.append("🎯 Apps: ${SettingsRepo.parseTargets(bot.targets).joinToString(", ") { PostWorker.appLabel(context, it) }}\n")
                 sb.append("📥 Queue: ${active.size} waiting (${ready.size} ready to post)\n")
                 sb.append("📅 Next upload: ${next?.let { fmt(it) } ?: "—"}\n")
                 lastPosted?.let {
@@ -84,7 +95,7 @@ object TelegramCommands {
                     client.sendMessage(chat, "Usage: /remove 2  (number from /list)")
                     return true
                 }
-                val active = dao.activeItems()
+                val active = mine(dao.activeItems())
                 if (n > active.size) {
                     client.sendMessage(chat, "No item #$n — only ${active.size} in queue. See /list")
                     return true
@@ -101,7 +112,7 @@ object TelegramCommands {
                     client.sendMessage(chat, "Usage: /regenerate 2  (number from /list)\nGenerates a fresh caption with your enabled methods.")
                     return true
                 }
-                val active = dao.activeItems()
+                val active = mine(dao.activeItems())
                 if (n > active.size) {
                     client.sendMessage(chat, "No item #$n — only ${active.size} in queue. See /list")
                     return true
@@ -121,14 +132,15 @@ object TelegramCommands {
             }
 
             "/clear" -> {
-                val n = dao.activeItems().size
-                dao.clearActive()
-                client.sendMessage(chat, "🧹 Cleared $n waiting videos.")
+                val items = mine(dao.activeItems())
+                items.forEach { dao.delete(it.id) }
+                QueueScheduler.reschedule(context)
+                client.sendMessage(chat, "🧹 Cleared ${items.size} waiting videos from ${bot.label()}'s queue.")
             }
 
             "/postnow" -> {
                 PostWorker.scheduleOneTime(context, forceNow = true)
-                client.sendMessage(chat, "⚡ Posting the next ready video right now…")
+                client.sendMessage(chat, "⚡ Posting check started — bots upload in serial order (this bot is #${bot.serial}).")
             }
 
             "/interval" -> {
@@ -137,10 +149,10 @@ object TelegramCommands {
                     client.sendMessage(chat, "Usage: /interval 3   (1–72 hours)")
                     return true
                 }
-                SettingsRepo.get(context).setIntervalHours(h)
+                SettingsRepo.get(context).updateBot(bot.copy(intervalHours = h))
                 QueueScheduler.reschedule(context)
                 PostWorker.scheduleOneTime(context)
-                client.sendMessage(chat, "⏰ Interval set: every $h hour(s). Queue re-slotted.")
+                client.sendMessage(chat, "⏰ ${bot.label()} interval set: every $h hour(s). Its queue re-slotted.")
             }
 
             "/time" -> {
@@ -150,7 +162,7 @@ object TelegramCommands {
                     client.sendMessage(chat, "Usage: /time 2 17:30   (item # from /list)")
                     return true
                 }
-                val active = dao.activeItems()
+                val active = mine(dao.activeItems())
                 if (n > active.size) {
                     client.sendMessage(chat, "No item #$n — only ${active.size} in queue. See /list")
                     return true
@@ -225,7 +237,7 @@ object TelegramCommands {
             }
 
             "/done" -> {
-                val posted = dao.byStatus(Status.POSTED)
+                val posted = mine(dao.byStatus(Status.POSTED))
                 if (posted.isEmpty()) {
                     client.sendMessage(chat, "Nothing posted yet.")
                     return true
@@ -272,5 +284,7 @@ object TelegramCommands {
         /logs — last events
 
         📥 Just send any video link to queue it.
+        🤖 Each bot has its own queue — commands apply to the bot you message.
+        Bots upload in serial order; set apps/interval per bot in the app Settings.
     """.trimIndent()
 }
