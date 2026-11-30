@@ -108,7 +108,16 @@ class PostActivity : Activity() {
             // 2) Now share the video into the warm app.
             setStatus("Opening upload screen…")
             try {
-                startActivity(directSendIntent(target, uri, caption))
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "video/mp4"
+                    putExtra(Intent.EXTRA_STREAM, Uri.parse(uri))
+                    putExtra(Intent.EXTRA_TEXT, caption)
+                    setPackage(target)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                startActivity(send)
             } catch (e: Exception) {
                 AppLog.log("POST", "Could not launch share into $target: ${e.message}")
                 finishWith(false, "Could not launch ${appLabel(target)}: ${e.message?.take(200)}")
@@ -162,54 +171,6 @@ class PostActivity : Activity() {
                 finish()
             }
         }
-    }
-
-    /**
-     * Shares straight into the app's posting screen via an explicit activity
-     * component. A package-only ACTION_SEND lets Android show its "Complete
-     * action using" chooser whenever the app has several matching screens
-     * (Feed / Stories / Reels…), and the "Always" preference is wiped by app
-     * updates — which kept breaking the flow. An explicit component never
-     * shows a chooser, so the route is effectively permanent. Candidates are
-     * probed in order against the installed app; if none exist in this app
-     * version we fall back to the package-only share (the built-in flow still
-     * auto-taps Feed there).
-     */
-    private fun directSendIntent(pkg: String, uri: String, caption: String): Intent {
-        val base = Intent(Intent.ACTION_SEND).apply {
-            type = "video/mp4"
-            putExtra(Intent.EXTRA_STREAM, Uri.parse(uri))
-            putExtra(Intent.EXTRA_TEXT, caption)
-            setPackage(pkg)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }
-        val candidates = when (pkg) {
-            ReelAccessibilityService.INSTAGRAM_PACKAGE -> listOf(
-                "com.instagram.share.common.ShareHandlerActivity",
-                "com.instagram.android.activity.ShareActivity"
-            )
-            ReelAccessibilityService.FACEBOOK_PACKAGE -> listOf(
-                "com.facebook.composer.activity.ComposerActivity",
-                "com.facebook.katana.IntentUriHandler"
-            )
-            else -> emptyList()
-        }
-        for (cls in candidates) {
-            val probe = Intent(base).setClassName(pkg, cls)
-            val resolved = try {
-                packageManager.resolveActivity(probe, 0)
-            } catch (e: Exception) {
-                null
-            }
-            if (resolved != null) {
-                AppLog.log("POST", "Direct share route: $pkg/$cls")
-                return probe
-            }
-        }
-        AppLog.log("POST", "No direct share route for $pkg — using package share")
-        return base
     }
 
     private fun appLabel(pkg: String): String = try {
