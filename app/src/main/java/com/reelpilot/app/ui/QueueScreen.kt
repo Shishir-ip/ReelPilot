@@ -67,12 +67,13 @@ import java.util.TimeZone
  * serial position. It's already on the phone, so no download step — it goes
  * READY and takes the next upload slot.
  */
-private suspend fun addGalleryVideo(context: android.content.Context, uri: android.net.Uri) {
+private suspend fun addGalleryVideo(context: android.content.Context, uri: android.net.Uri, botId: String? = null) {
     try {
         val s = SettingsRepo.get(context).current()
         val dao = AppDatabase.get(context).queueDao()
-        // Gallery videos join the primary (lowest serial) bot's queue.
-        val primary = SettingsRepo.primaryBot(s)
+        // The user picks which bot's queue the video joins; default = primary.
+        val bots = SettingsRepo.effectiveBots(s)
+        val primary = bots.firstOrNull { it.id == botId } ?: SettingsRepo.primaryBot(s)
 
         val name = context.contentResolver.query(
             uri, arrayOf(android.provider.MediaStore.Video.Media.DISPLAY_NAME), null, null, null
@@ -228,16 +229,49 @@ fun QueueScreen() {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Queue", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-            var pickedUri by remember { mutableStateOf<String?>(null) }
+            var addBotId by remember { mutableStateOf<String?>(null) }
+            var showAddBotPicker by remember { mutableStateOf(false) }
             val galleryPicker = androidx.activity.compose.rememberLauncherForActivityResult(
                 androidx.activity.result.contract.ActivityResultContracts.GetContent()
             ) { uri ->
                 if (uri != null) {
-                    pickedUri = uri.toString()
-                    scope.launch { addGalleryVideo(context, uri) }
+                    val target = addBotId
+                    scope.launch { addGalleryVideo(context, uri, target) }
                 }
             }
-            TextButton(onClick = { galleryPicker.launch("video/*") }) { Text("➕ Add") }
+            TextButton(onClick = {
+                if (bots.size > 1) {
+                    // Several queues — ask which bot this video belongs to.
+                    showAddBotPicker = true
+                } else {
+                    addBotId = bots.firstOrNull()?.id
+                    galleryPicker.launch("video/*")
+                }
+            }) { Text("➕ Add") }
+            if (showAddBotPicker) {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { showAddBotPicker = false },
+                    title = { Text("Add video to which queue?") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            bots.forEach { b ->
+                                TextButton(
+                                    onClick = {
+                                        addBotId = b.id
+                                        showAddBotPicker = false
+                                        galleryPicker.launch("video/*")
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("#${b.serial} ${b.label()}") }
+                            }
+                        }
+                    },
+                    confirmButton = {},
+                    dismissButton = {
+                        TextButton(onClick = { showAddBotPicker = false }) { Text("Cancel") }
+                    }
+                )
+            }
             TextButton(onClick = { showReconstruct = true }) { Text("🛠 Reconstruct") }
             TextButton(onClick = {
                 scope.launch {

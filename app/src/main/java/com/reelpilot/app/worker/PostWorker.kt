@@ -234,7 +234,7 @@ class PostWorker(context: Context, params: WorkerParameters) :
                         NotifyOutbox.enqueue(
                             ctx,
                             item.chatId,
-                            "⚠️ No recorded flow for $label — skipping it and continuing with the other apps.\nOpen ReelPilot → Settings → Post to apps → record a flow for it, then retry.",
+                            "⚠️ No recorded flow for $label — skipping it and continuing with the other apps.\nOpen ReelPilot → Settings → Apps → record a flow for it, then retry.",
                             item.botId
                         )
                         continue

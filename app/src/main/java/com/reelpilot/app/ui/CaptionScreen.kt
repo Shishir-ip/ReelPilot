@@ -56,7 +56,10 @@ fun CaptionScreen() {
     val methodMap = SettingsRepo.parseStringMap(settings.captionMethods)
     val modes = SettingsRepo.parseStringMap(settings.captionModes)
     val manual = SettingsRepo.parseStringMap(settings.captionManual)
-    val targets = SettingsRepo.parseTargets(settings.targets)
+    val targets = SettingsRepo.effectiveBots(settings)
+        .flatMap { SettingsRepo.parseTargets(it.targets) }
+        .distinct()
+        .ifEmpty { SettingsRepo.parseTargets(settings.targets) }
 
     fun toast(msg: String) { scope.launch { snackbar.showSnackbar(msg) } }
 
@@ -345,7 +348,7 @@ fun CaptionScreen() {
                     }
                 }
                 if (targets.isEmpty()) {
-                    Text("No target apps selected — set them in Settings → Post to apps.")
+                    Text("No target apps selected — set them in each bot's Edit dialog (Settings → Telegram bots).")
                 }
             }
         }

@@ -162,6 +162,7 @@ private fun BotEditDialog(
     var token by remember { mutableStateOf(bot?.token ?: "") }
     var serial by remember { mutableStateOf((bot?.serial ?: 1).toString()) }
     var interval by remember { mutableStateOf(bot?.intervalHours ?: defaultInterval) }
+    var prompt by remember { mutableStateOf(bot?.prompt ?: "") }
     var targets by remember {
         mutableStateOf(SettingsRepo.parseTargets(bot?.targets ?: defaultTargets).toSet())
     }
@@ -221,8 +222,10 @@ private fun BotEditDialog(
                     valueRange = 1f..48f,
                     steps = 46
                 )
-                Text("Post to apps:", style = MaterialTheme.typography.bodyMedium)
-                known.forEach { (pkg, label) ->
+                Text("Post to apps (only this bot):", style = MaterialTheme.typography.bodyMedium)
+                val customPkgs = targets.filter { pkg -> known.none { it.first == pkg } }
+                val appRows = known + customPkgs.map { it to PostWorker.appLabel(context, it) }
+                appRows.forEach { (pkg, label) ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(
                             checked = pkg in targets,
@@ -236,14 +239,23 @@ private fun BotEditDialog(
                 OutlinedButton(onClick = { showAppPicker = true }, modifier = Modifier.fillMaxWidth()) {
                     Text("➕ Other app from the app list")
                 }
-                val custom = targets.filter { pkg -> known.none { it.first == pkg } }
-                if (custom.isNotEmpty()) {
-                    Text(
-                        "Also: " + custom.joinToString(", ") { PostWorker.appLabel(context, it) },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
+                Text(
+                    "Each bot has its own app selection. Flows are shared by all bots (Settings → Apps).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = prompt, onValueChange = { prompt = it },
+                    label = { Text("Caption prompt (optional)") },
+                    placeholder = { Text("Blank = shared prompt from the Caption tab") },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 3
+                )
+                Text(
+                    "This bot's videos are captioned with the same methods and API keys as every other bot, but using this prompt instead of the shared one.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         },
         confirmButton = {
@@ -259,7 +271,9 @@ private fun BotEditDialog(
                         intervalHours = interval,
                         targets = targets.joinToString(","),
                         nextPostAt = bot?.nextPostAt ?: 0L,
-                        lastChatId = bot?.lastChatId ?: 0L
+                        lastChatId = bot?.lastChatId ?: 0L,
+                        prompt = prompt.trim(),
+                        watchFolderUri = bot?.watchFolderUri ?: ""
                     )
                 )
             }) { Text("Save") }

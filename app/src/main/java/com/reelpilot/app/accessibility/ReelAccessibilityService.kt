@@ -694,7 +694,7 @@ class ReelAccessibilityService : AccessibilityService() {
             val t = com.reelpilot.app.data.SettingsRepo.get(applicationContext).current()
             val steps = recordedFlowFor(pkg, t)
             if (steps.isEmpty()) {
-                return@withContext Pair(false, "No recorded flow for this app — record one in Settings → Post to apps")
+                return@withContext Pair(false, "No recorded flow for this app — record one in Settings → Apps")
             }
             step("Waiting for the target app ($pkg) to open…")
             if (!waitForPackage(pkg, t.igOpenWaitSec * 1000L)) {

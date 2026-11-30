@@ -359,6 +359,18 @@ class SettingsRepo(private val context: Context) {
 
         fun primaryBot(s: AppSettings): BotConfig? = effectiveBots(s).firstOrNull()
 
+        /** This bot's custom caption prompt, or "" to use the shared one. */
+        fun botPromptOverride(s: AppSettings, botId: String): String =
+            botFor(s, botId)?.prompt?.trim() ?: ""
+
+        /** The folder this bot watches. The primary bot falls back to the
+         *  legacy global watch folder so upgrades keep working. */
+        fun watchFolderFor(s: AppSettings, bot: BotConfig): String {
+            if (bot.watchFolderUri.isNotBlank()) return bot.watchFolderUri
+            if (bot.id == effectiveBots(s).firstOrNull()?.id) return s.watchFolderUri
+            return ""
+        }
+
         /** The bot an item belongs to; unknown/legacy ids fall back to primary. */
         fun botFor(s: AppSettings, botId: String): BotConfig? {
             val bots = effectiveBots(s)

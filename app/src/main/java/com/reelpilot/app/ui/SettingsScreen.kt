@@ -61,7 +61,6 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
     val settings by SettingsRepo.get(context).flow.collectAsState(initial = AppSettings())
 
     var caption by remember(settings.caption) { mutableStateOf(settings.caption) }
-    var interval by remember(settings.intervalHours) { mutableStateOf(settings.intervalHours) }
     var anyone by remember(settings.allowAnyone) { mutableStateOf(settings.allowAnyone) }
     var testLink by remember { mutableStateOf("") }
 
@@ -138,33 +137,6 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
             }
         }
 
-        // ---- Interval
-        Card {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Posting interval (primary bot)", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "Bot #1 posts every $interval hour${if (interval > 1) "s" else ""}. Other bots have their own interval — set it in their Edit dialog in the Bots card above.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf(1, 2, 3, 4, 6).forEach { h ->
-                        FilterChip(
-                            selected = interval == h,
-                            onClick = { interval = h },
-                            label = { Text("${h}h") }
-                        )
-                    }
-                }
-                Slider(
-                    value = interval.toFloat(),
-                    onValueChange = { interval = it.toInt() },
-                    valueRange = 1f..48f,
-                    steps = 46
-                )
-            }
-        }
-
         // ---- Accept anyone
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.weight(1f)) {
@@ -178,17 +150,16 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
             Switch(checked = anyone, onCheckedChange = { anyone = it })
         }
 
-        // ---- Post to apps (multi-target) + flows
+        // ---- Apps: shared automation flows (per-bot app selection is in each bot's Edit)
         Card {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Post to apps", style = MaterialTheme.typography.titleMedium)
+                Text("Apps", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "The same video is posted to every selected app, one after another — a failed app is skipped and the rest still post. Instagram and Facebook have built-in automation (posts as Feed); other apps need a recorded tap flow (auto-clicker style).",
+                    "Which apps each bot posts to is chosen in that bot's Edit dialog (Telegram bots card above) — every bot has its own selection. Here you only manage the automation flows, and they are shared by all bots. Instagram and Facebook have built-in automation (posts as Feed); other apps need a recorded tap flow (auto-clicker style).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                val selected = SettingsRepo.parseTargets(settings.targets).toMutableSet()
                 val flows = SettingsRepo.parseFlows(settings.flows)
                 val known = listOf(
                     "com.instagram.android" to "Instagram",
@@ -197,29 +168,22 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
                     "com.zhiliaoapp.musically" to "TikTok",
                     "com.snapchat.android" to "Snapchat"
                 )
-                fun rebuildCsv(): String {
-                    val customs = selected.filter { pkg -> known.none { it.first == pkg } }
-                    return (known.map { it.first }.filter { it in selected } + customs)
-                        .joinToString(",").ifBlank { "com.instagram.android" }
-                }
+                // Every app any bot posts to, plus any app with a recorded flow.
+                val customPkgs = (
+                    SettingsRepo.effectiveBots(settings).flatMap { SettingsRepo.parseTargets(it.targets) } +
+                        flows.keys
+                    ).filter { pkg -> known.none { it.first == pkg } }.distinct()
+                val appRows = known + customPkgs.map { it to com.reelpilot.app.worker.PostWorker.appLabel(context, it) }
                 fun isInstalled(pkg: String): Boolean = try {
                     context.packageManager.getLaunchIntentForPackage(pkg) != null
                 } catch (e: Exception) {
                     false
                 }
 
-                known.forEach { (pkg, label) ->
+                appRows.forEach { (pkg, label) ->
                     val installed = isInstalled(pkg)
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Checkbox(
-                                checked = pkg in selected,
-                                onCheckedChange = { on ->
-                                    if (on) selected.add(pkg) else if (selected.size > 1) selected.remove(pkg)
-                                    scope.launch { SettingsRepo.get(context).setTargets(rebuildCsv()) }
-                                },
-                                enabled = installed
-                            )
                             Column(Modifier.weight(1f)) {
                                 Text(label + if (installed) "" else " (not installed)", style = MaterialTheme.typography.bodyLarge)
                                 val hasFlow = SettingsRepo.hasRecordedFlow(settings, pkg)
@@ -265,62 +229,6 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
                     }
                 }
 
-                // Any other installed app
-                var showAppDialog by remember { mutableStateOf(false) }
-                OutlinedButton(onClick = { showAppDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text("➕  Add any other app from the app list")
-                }
-                if (showAppDialog) {
-                    val pm = context.packageManager
-                    val apps = remember {
-                        pm.queryIntentActivities(
-                            android.content.Intent(android.content.Intent.ACTION_MAIN)
-                                .addCategory(android.content.Intent.CATEGORY_LAUNCHER), 0
-                        ).map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
-                            .filter { (pkg, _) -> pkg != context.packageName && known.none { it.first == pkg } }
-                            .distinctBy { it.first }
-                            .sortedBy { it.second.lowercase() }
-                    }
-                    AlertDialog(
-                        onDismissRequest = { showAppDialog = false },
-                        title = { Text("Pick an app") },
-                        text = {
-                            LazyColumn(Modifier.height(360.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                items(apps) { (pkg, label) ->
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                if (pkg in selected) selected.remove(pkg) else selected.add(pkg)
-                                                scope.launch { SettingsRepo.get(context).setTargets(rebuildCsv()) }
-                                                showAppDialog = false
-                                            }
-                                            .padding(8.dp)
-                                    ) {
-                                        Text(label, style = MaterialTheme.typography.bodyLarge)
-                                        Spacer(Modifier.weight(1f))
-                                        if (pkg in selected) Text("✓", color = MaterialTheme.colorScheme.primary)
-                                    }
-                                }
-                            }
-                        },
-                        confirmButton = {
-                            TextButton(onClick = { showAppDialog = false }) { Text("Close") }
-                        }
-                    )
-                }
-                val customSelected = selected.filter { pkg -> known.none { it.first == pkg } }
-                if (customSelected.isNotEmpty()) {
-                    Text(
-                        "Also posting to: " + customSelected.joinToString(", ") {
-                            com.reelpilot.app.worker.PostWorker.appLabel(context, it)
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-
                 HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f))
                 Text("Flows", style = MaterialTheme.typography.titleSmall)
                 Text(
@@ -342,7 +250,7 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
                 ) {
-                    SettingsRepo.parseTargets(settings.targets).forEach { pkg ->
+                    appRows.forEach { (pkg, _) ->
                         FilterChip(
                             selected = recordTarget == pkg,
                             onClick = { recordTarget = pkg },
@@ -565,52 +473,92 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Folder, battery & cleanup", style = MaterialTheme.typography.titleMedium)
 
-                // Watched folder
-                Text("Watched folder", style = MaterialTheme.typography.titleSmall)
+                // Watched folders — one per bot
+                Text("Watched folders", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "Pick a folder on the phone. Any video you copy into it (e.g. over USB) is auto-queued — each video only once.",
+                    "Pick a folder for each bot. Any video you copy into a bot's folder (e.g. over USB) is auto-queued into THAT bot's queue — each video only once.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                val folderName = remember(settings.watchFolderUri) {
-                    try {
-                        settings.watchFolderUri.takeIf { it.isNotBlank() }?.let {
-                            androidx.documentfile.provider.DocumentFile.fromTreeUri(
-                                context, android.net.Uri.parse(it)
-                            )?.name
-                        } ?: ""
-                    } catch (e: Exception) { "" }
-                }
-                Text(
-                    if (folderName.isNullOrBlank()) "No folder selected" else "📁 Watching: $folderName",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (folderName.isNullOrBlank()) MaterialTheme.colorScheme.onSurfaceVariant
-                    else MaterialTheme.colorScheme.primary
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    val treePicker = androidx.activity.compose.rememberLauncherForActivityResult(
-                        androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()
-                    ) { uri ->
-                        if (uri != null) {
-                            scope.launch {
-                                runCatching {
-                                    context.contentResolver.takePersistableUriPermission(
-                                        uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                    )
-                                }
-                                SettingsRepo.get(context).setWatchFolderUri(uri.toString())
-                                toast("Folder set — new videos there will be auto-queued")
+                val watchBots = SettingsRepo.effectiveBots(settings)
+                var folderPickBot by remember { mutableStateOf<com.reelpilot.app.data.BotConfig?>(null) }
+                val treePicker = androidx.activity.compose.rememberLauncherForActivityResult(
+                    androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()
+                ) { uri ->
+                    val b = folderPickBot
+                    folderPickBot = null
+                    if (uri != null) {
+                        scope.launch {
+                            runCatching {
+                                context.contentResolver.takePersistableUriPermission(
+                                    uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                )
                             }
+                            val repo = SettingsRepo.get(context)
+                            if (b != null) {
+                                val fresh = SettingsRepo.botFor(repo.current(), b.id) ?: b
+                                repo.updateBot(fresh.copy(watchFolderUri = uri.toString()))
+                            } else {
+                                repo.setWatchFolderUri(uri.toString())
+                            }
+                            toast("Folder set — new videos there will be auto-queued")
                         }
                     }
-                    OutlinedButton(onClick = { treePicker.launch(null) }, modifier = Modifier.weight(1f)) {
-                        Text("📁 Choose folder", maxLines = 1)
+                }
+                fun folderNameOf(uriStr: String): String? = try {
+                    uriStr.takeIf { it.isNotBlank() }?.let {
+                        androidx.documentfile.provider.DocumentFile.fromTreeUri(
+                            context, android.net.Uri.parse(it)
+                        )?.name
                     }
-                    OutlinedButton(
-                        onClick = { scope.launch { SettingsRepo.get(context).setWatchFolderUri("") } },
-                        enabled = settings.watchFolderUri.isNotBlank(),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Stop watching", maxLines = 1) }
+                } catch (e: Exception) { null }
+
+                if (watchBots.isEmpty()) {
+                    val fn = folderNameOf(settings.watchFolderUri)
+                    Text(
+                        if (fn.isNullOrBlank()) "No folder selected" else "📁 Watching: $fn",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (fn.isNullOrBlank()) MaterialTheme.colorScheme.onSurfaceVariant
+                        else MaterialTheme.colorScheme.primary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = { folderPickBot = null; treePicker.launch(null) }, modifier = Modifier.weight(1f)) {
+                            Text("📁 Choose folder", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { scope.launch { SettingsRepo.get(context).setWatchFolderUri("") } },
+                            enabled = settings.watchFolderUri.isNotBlank(),
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Stop watching", maxLines = 1) }
+                    }
+                } else {
+                    watchBots.forEach { b ->
+                        val eff = SettingsRepo.watchFolderFor(settings, b)
+                        val fn = folderNameOf(eff)
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.weight(1f)) {
+                                Text("#${b.serial} ${b.label()}", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    if (fn.isNullOrBlank()) "No folder selected" else "📁 $fn",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (fn.isNullOrBlank()) MaterialTheme.colorScheme.onSurfaceVariant
+                                    else MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            TextButton(onClick = { folderPickBot = b; treePicker.launch(null) }) { Text("📁 Choose") }
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        val repo = SettingsRepo.get(context)
+                                        val fresh = SettingsRepo.botFor(repo.current(), b.id) ?: b
+                                        repo.updateBot(fresh.copy(watchFolderUri = ""))
+                                        if (b.id == watchBots.firstOrNull()?.id) repo.setWatchFolderUri("")
+                                    }
+                                },
+                                enabled = eff.isNotBlank()
+                            ) { Text("✕") }
+                        }
+                    }
                 }
 
                 // Battery alert
@@ -745,7 +693,6 @@ fun SettingsScreen(onOpenLogs: () -> Unit = {}) {
             onClick = {
                 scope.launch {
                     SettingsRepo.get(context).setCaption(caption)
-                    SettingsRepo.get(context).setIntervalHours(interval)
                     SettingsRepo.get(context).setAllowAnyone(anyone)
                     if (SettingsRepo.effectiveBots(SettingsRepo.get(context).current()).isNotEmpty()) {
                         TgPollService.start(context)

@@ -20,7 +20,13 @@ data class BotConfig(
     val intervalHours: Int = 2,
     val targets: String = "com.instagram.android",
     val nextPostAt: Long = 0L,
-    val lastChatId: Long = 0L
+    val lastChatId: Long = 0L,
+    // Per-bot caption prompt. Blank = use the shared prompt from the Caption
+    // tab. Methods and API key pools stay shared by all bots.
+    val prompt: String = "",
+    // Per-bot watched folder (SAF tree uri). Blank = no folder for this bot
+    // (the primary bot falls back to the legacy global watch folder).
+    val watchFolderUri: String = ""
 ) {
     fun label(): String = name.ifBlank { "Bot $serial" }
 
@@ -33,6 +39,8 @@ data class BotConfig(
         .put("targets", targets)
         .put("nextAt", nextPostAt)
         .put("chat", lastChatId)
+        .put("prompt", prompt)
+        .put("watchFolder", watchFolderUri)
 
     companion object {
         fun fromJson(o: JSONObject): BotConfig = BotConfig(
@@ -43,7 +51,9 @@ data class BotConfig(
             intervalHours = o.optInt("interval", 2).coerceIn(1, 72),
             targets = o.optString("targets", "com.instagram.android"),
             nextPostAt = o.optLong("nextAt", 0L),
-            lastChatId = o.optLong("chat", 0L)
+            lastChatId = o.optLong("chat", 0L),
+            prompt = o.optString("prompt", ""),
+            watchFolderUri = o.optString("watchFolder", "")
         )
 
         fun parseList(json: String): List<BotConfig> = try {

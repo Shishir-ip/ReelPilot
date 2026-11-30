@@ -238,7 +238,9 @@ object CaptionGenerator {
             return null
         }
         val s = SettingsRepo.get(ctx).current()
-        return geminiCaption(ctx, raw, SettingsRepo.effectiveScrapGeminiPrompt(s), "Scraped caption")
+        val prompt = SettingsRepo.botPromptOverride(s, item.botId)
+            .ifBlank { SettingsRepo.effectiveScrapGeminiPrompt(s) }
+        return geminiCaption(ctx, raw, prompt, "Scraped caption")
     }
 
     // ------------------------------------ method 2: CaptAPI summary + Gemini
@@ -317,7 +319,10 @@ object CaptionGenerator {
             }
             apis = CaptionApi.parseList(SettingsRepo.get(ctx).current().captApis)
         }
-        return geminiCaption(ctx, summary!!, SettingsRepo.effectiveGeminiPrompt(SettingsRepo.get(ctx).current()), "Video summary")
+        val sNow = SettingsRepo.get(ctx).current()
+        val prompt = SettingsRepo.botPromptOverride(sNow, item.botId)
+            .ifBlank { SettingsRepo.effectiveGeminiPrompt(sNow) }
+        return geminiCaption(ctx, summary!!, prompt, "Video summary")
     }
 
     /** Sends source text (summary or scraped caption) to Gemini with the given prompt. */
@@ -400,7 +405,8 @@ object CaptionGenerator {
             val api = pickRandom(apis, tried, 1) ?: return null
             tried.add(api)
             try {
-                val prompt = SettingsRepo.effectivePrompt(s)
+                val prompt = SettingsRepo.botPromptOverride(s, item.botId)
+                    .ifBlank { SettingsRepo.effectivePrompt(s) }
                 val field = SettingsRepo.effectiveResponseField(s)
                 val url = "https://api.socialkit.dev/$platform/summarize" +
                     "?access_key=" + URLEncoder.encode(api.key, "UTF-8") +

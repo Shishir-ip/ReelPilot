@@ -13,9 +13,10 @@ import com.reelpilot.app.util.Format
 import android.media.MediaMetadataRetriever
 
 /**
- * Watches a user-picked storage folder: any new video file dropped in
- * (e.g. copied over USB from a PC) is auto-queued. Files are remembered
- * by name+size so the same video is never queued twice.
+ * Watches the user-picked storage folders: any new video file dropped in
+ * (e.g. copied over USB from a PC) is auto-queued. Each bot can watch its
+ * OWN folder — videos land in that bot's queue. Files are remembered by
+ * name+size per folder so the same video is never queued twice.
  */
 object FolderWatcher {
 
@@ -24,9 +25,33 @@ object FolderWatcher {
     suspend fun scan(context: Context) {
         val ctx = context.applicationContext
         val settings = SettingsRepo.get(ctx).current()
-        if (settings.watchFolderUri.isBlank()) return
+        val bots = SettingsRepo.effectiveBots(settings)
+        if (bots.isEmpty()) {
+            // Legacy single-bot mode: one global folder, primary queue.
+            if (settings.watchFolderUri.isNotBlank()) {
+                scanFolder(ctx, settings.watchFolderUri, null, settings, "seen")
+            }
+            return
+        }
+        for (bot in bots) {
+            val folder = SettingsRepo.watchFolderFor(settings, bot)
+            if (folder.isBlank()) continue
+            // The primary bot's legacy folder keeps the old "seen" set so
+            // upgrades never re-queue videos that were already added.
+            val seenKey = if (bot.watchFolderUri.isBlank()) "seen" else "seen_${bot.id}"
+            scanFolder(ctx, folder, bot, settings, seenKey)
+        }
+    }
+
+    private suspend fun scanFolder(
+        ctx: Context,
+        folderUri: String,
+        bot: com.reelpilot.app.data.BotConfig?,
+        settings: com.reelpilot.app.data.AppSettings,
+        seenKey: String
+    ) {
         try {
-            val treeUri = Uri.parse(settings.watchFolderUri)
+            val treeUri = Uri.parse(folderUri)
             val dir = DocumentFile.fromTreeUri(ctx, treeUri) ?: return
             if (!dir.exists() || !dir.canRead()) {
                 AppLog.log("WATCH", "Watched folder unreadable — re-select it in Settings")
@@ -34,11 +59,9 @@ object FolderWatcher {
             }
 
             val prefs = ctx.getSharedPreferences("watched", Context.MODE_PRIVATE)
-            val seen = (prefs.getStringSet("seen", emptySet()) ?: emptySet()).toMutableSet()
+            val seen = (prefs.getStringSet(seenKey, emptySet()) ?: emptySet()).toMutableSet()
 
             val dao = AppDatabase.get(ctx).queueDao()
-            // Folder videos join the primary (lowest serial) bot's queue.
-            val primary = SettingsRepo.primaryBot(settings)
             var added = 0
             val names = mutableListOf<String>()
 
@@ -71,11 +94,11 @@ object FolderWatcher {
                         title = name,
                         // Local videos post with their file name as the caption.
                         caption = name.substringBeforeLast('.').ifBlank { name },
-                        chatId = primary?.lastChatId ?: settings.lastChatId,
+                        chatId = bot?.lastChatId ?: settings.lastChatId,
                         status = Status.READY,
                         progress = 100,
                         localUri = localUri,
-                        botId = primary?.id ?: ""
+                        botId = bot?.id ?: ""
                     ))
                     names.add("$name${if (durMs > 0) " (${Format.duration(durMs)})" else ""}")
                     added++
@@ -84,17 +107,22 @@ object FolderWatcher {
                 }
             }
 
-            prefs.edit().putStringSet("seen", seen).apply()
+            prefs.edit().putStringSet(seenKey, seen).apply()
 
             if (added > 0) {
                 QueueScheduler.reschedule(ctx)
                 PostWorker.scheduleOneTime(ctx)
                 val list = names.take(5).joinToString("\n") { "• $it" }
-                TelegramClient(primary?.token ?: settings.botToken).sendMessage(
-                    primary?.lastChatId ?: settings.lastChatId,
-                    "📂 $added new video${if (added > 1) "s" else ""} added from watched folder:\n$list"
-                )
-                AppLog.log("WATCH", "Auto-queued $added video(s) from watched folder")
+                val token = bot?.token ?: settings.botToken
+                val chat = bot?.lastChatId ?: settings.lastChatId
+                if (token.isNotBlank() && chat > 0) {
+                    com.reelpilot.app.telegram.NotifyOutbox.enqueue(
+                        ctx, chat,
+                        "📂 $added new video${if (added > 1) "s" else ""} added from ${bot?.label() ?: "the"} watched folder:\n$list",
+                        bot?.id ?: ""
+                    )
+                }
+                AppLog.log("WATCH", "Auto-queued $added video(s) from ${bot?.label() ?: "legacy"} watched folder")
             }
         } catch (e: Exception) {
             AppLog.log("WATCH", "Folder scan failed: ${e.message}")
