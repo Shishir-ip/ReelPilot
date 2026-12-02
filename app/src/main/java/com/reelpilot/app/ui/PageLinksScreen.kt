@@ -77,7 +77,7 @@ fun PageLinksScreen() {
 
     val cfg = snap.config
     val st = snap.state
-    val nextDue = cfg.startMinute + st.queuedToday * cfg.intervalMin
+    val nextDue = if (st.lastQueueMin >= 0) st.lastQueueMin + cfg.intervalMin else cfg.startMinute
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -263,6 +263,7 @@ fun PageLinksScreen() {
                     "⏭ Next queue slot: " + if (st.queuedToday >= cfg.perDay) "tomorrow" else PageLinksStore.fmtMinute(nextDue),
                     style = MaterialTheme.typography.bodyMedium
                 )
+                if (st.testPending) Text("🧪 Test running — fetching links, 1 reel will land in the queue shortly", style = MaterialTheme.typography.bodySmall)
                 if (st.offline) Text("📡 offline — will retry", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 if (st.lastError.isNotBlank()) Text("⚠️ ${st.lastError}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -270,13 +271,18 @@ fun PageLinksScreen() {
                         onClick = { scope.launch { busy = true; PageLinksEngine.tick(context, forceHarvest = true); refresh(); busy = false } },
                         enabled = !busy && cfg.enabled && cfg.apifyToken.isNotBlank() && cfg.pages.isNotEmpty(),
                         modifier = Modifier.weight(1f)
-                    ) { Text("Harvest now") }
+                    ) { Text("Fetch links now") }
                     OutlinedButton(
                         onClick = { scope.launch { busy = true; PageLinksEngine.tick(context, forceQueueOne = true); refresh(); busy = false } },
-                        enabled = !busy && cfg.enabled && snap.pool.isNotEmpty(),
+                        enabled = !busy && cfg.enabled && cfg.apifyToken.isNotBlank() && cfg.pages.isNotEmpty(),
                         modifier = Modifier.weight(1f)
-                    ) { Text("Fetch one now") }
+                    ) { Text("Test: add 1 to queue") }
                 }
+                Text(
+                    "Fetch links = collect reel links from your pages into the pool. Test = put one reel into the queue right now — it downloads, gets a caption and shows in Queue exactly like a Telegram link.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 if (snap.history.isNotEmpty()) {
                     Text("Recently queued", style = MaterialTheme.typography.titleSmall)
                     snap.history.takeLast(10).reversed().forEach { h ->

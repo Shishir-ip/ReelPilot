@@ -99,6 +99,8 @@ class PageLinksState {
     val depth: MutableMap<String, Int> = mutableMapOf()      // harvest depth per page
     val strikes: MutableMap<String, Int> = mutableMapOf()    // empty-harvest strikes today
     val attempts: MutableMap<String, Int> = mutableMapOf()   // queue attempts per reel id
+    var lastQueueMin: Int = -1
+    var testPending: Boolean = false
     var lastError: String = ""
     var offline: Boolean = false
 
@@ -113,6 +115,8 @@ class PageLinksState {
         .put("depth", JSONObject(depth.toMap()))
         .put("strikes", JSONObject(strikes.toMap()))
         .put("attempts", JSONObject(attempts.toMap()))
+        .put("lastQueueMin", lastQueueMin)
+        .put("testPending", testPending)
         .put("lastError", lastError)
         .put("offline", offline)
 
@@ -128,6 +132,8 @@ class PageLinksState {
             o.optJSONObject("depth")?.let { j -> j.keys().forEach { depth[it] = j.optInt(it, 25) } }
             o.optJSONObject("strikes")?.let { j -> j.keys().forEach { strikes[it] = j.optInt(it, 0) } }
             o.optJSONObject("attempts")?.let { j -> j.keys().forEach { attempts[it] = j.optInt(it, 0) } }
+            lastQueueMin = o.optInt("lastQueueMin", -1)
+            testPending = o.optBoolean("testPending", false)
             lastError = o.optString("lastError", "")
             offline = o.optBoolean("offline", false)
         }

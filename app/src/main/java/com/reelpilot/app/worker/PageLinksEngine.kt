@@ -40,7 +40,7 @@ object PageLinksEngine {
     private const val API = "https://api.apify.com/v2"
     private const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
-    /** One engine cycle. [forceHarvest] = "Harvest now", [forceQueueOne] = "Fetch one now". */
+    /** One engine cycle. [forceHarvest] = "Fetch links now", [forceQueueOne] = "Test: add 1 to queue". */
     suspend fun tick(context: Context, forceHarvest: Boolean = false, forceQueueOne: Boolean = false) {
         if (!mutex.tryLock()) return
         try {
@@ -54,6 +54,7 @@ object PageLinksEngine {
             if (st.day != today) {
                 st.day = today
                 st.queuedToday = 0
+                st.lastQueueMin = -1
                 st.perPageToday.clear()
                 st.strikes.clear()
                 st.attempts.clear()
@@ -62,9 +63,13 @@ object PageLinksEngine {
             // 2. Clean pool: anything already queued forever is dropped.
             snap.pool.removeAll { it.videoId in snap.sentIds }
 
-            // 3. Harvest manager.
+            // A requested Test stays pending until a reel actually lands in the queue.
+            if (forceQueueOne) st.testPending = true
+            val wantOne = st.testPending
+
+            // 3. Harvest manager (a Test with an empty pool forces a harvest).
             try {
-                harvest(context, snap, forceHarvest)
+                harvest(context, snap, forceHarvest || (wantOne && snap.pool.isEmpty()))
                 st.offline = false
             } catch (e: java.io.IOException) {
                 st.offline = true
@@ -102,11 +107,12 @@ object PageLinksEngine {
                     val items = apiGetArray("/datasets/${st.pendingDatasetId}/items", cfg.apifyToken)
                     val added = normalize(items, st.pendingPage, cfg.maxDurationSec, snap.sentIds, snap.pool)
                     val page = st.pendingPage
-                    st.depth[page] = ((st.depth[page] ?: 25) + 25).coerceAtMost(150)
                     if (added == 0) {
                         st.strikes[page] = (st.strikes[page] ?: 0) + 1
                         if ((st.strikes[page] ?: 0) >= 3)
                             AppLog.log("PAGES", "Page skipped for today (3 empty harvests): $page")
+                        if (st.testPending && items.length() > 0)
+                            st.lastError = "Test: page returned ${items.length()} reel(s) but none new (already queued or too long)"
                     } else {
                         st.strikes[page] = 0
                         notifyHarvest(context, snap, page, added)
@@ -136,7 +142,7 @@ object PageLinksEngine {
         if (eligible.isEmpty()) return
         val min = eligible.minOf { counts[it] ?: 0 }
         val page = eligible.filter { (counts[it] ?: 0) == min }.random()
-        val depth = st.depth[page] ?: 25
+        val depth = 25   // fixed: keeps Apify cost ~25 reels per harvest on the free plan
 
         val isIg = page.contains("instagram.com", ignoreCase = true)
         val actor = if (isIg) "apify~instagram-reel-scraper" else "apify~facebook-reels-scraper"
@@ -147,6 +153,7 @@ object PageLinksEngine {
         else JSONObject()
             .put("startUrls", JSONArray(listOf(JSONObject().put("url", page))))
             .put("resultsLimit", depth)
+            .put("onlyPostsNewerThan", "7 days")
 
         val resp = apiPost("/acts/$actor/runs", cfg.apifyToken, body)
         val data = resp.optJSONObject("data")
@@ -160,7 +167,10 @@ object PageLinksEngine {
         PageLinksStore.save(context, snap)
     }
 
-    /** Defensive normalization of FB/IG scraper items into pool reels. */
+    /** Defensive normalization of FB/IG scraper items into pool reels.
+     *  Handles the real apify/facebook-reels-scraper schema (shareable_url,
+     *  video.id, playback_video.length_in_second / video.playable_duration_in_ms)
+     *  and the instagram-reel-scraper schema (url, shortCode, duration…). */
     private fun normalize(
         items: JSONArray, page: String, maxDur: Int,
         sentIds: Set<String>, pool: MutableList<PoolReel>
@@ -170,33 +180,45 @@ object PageLinksEngine {
         for (i in 0 until items.length()) {
             val o = items.optJSONObject(i) ?: continue
             val isIg = page.contains("instagram.com", ignoreCase = true)
+            val video = o.optJSONObject("video")
+            val playback = o.optJSONObject("playback_video")
 
-            var url = o.optString("url").ifBlank { o.optString("videoUrl") }
-            val shortCode = o.optString("shortCode")
-            var id = o.optString("id").ifBlank { shortCode }
-            if (id.isBlank()) {
-                id = Regex("(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)").find(url)?.groupValues?.get(1) ?: ""
-            }
+            val url = listOf(
+                o.optString("shareable_url"), o.optString("url"), o.optString("topLevelReelUrl"),
+                playback?.optString("permalink_url") ?: "", o.optString("videoUrl"), o.optString("postUrl")
+            ).firstOrNull { it.isNotBlank() } ?: ""
+            var id = listOf(
+                video?.optString("id") ?: "", o.optString("shortCode"), o.optString("id"), o.optString("videoId")
+            ).firstOrNull { it.isNotBlank() } ?: ""
+            if (id.isBlank()) id = Regex("(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)").find(url)?.groupValues?.get(1) ?: ""
+            if (id.isBlank()) id = o.optString("post_id")
             if (id.isBlank()) id = Regex("(\\d{6,})").find(url)?.value ?: ""
-            if (url.isBlank() && id.isNotBlank()) {
-                url = if (isIg) "https://www.instagram.com/reel/$id/" else "https://www.facebook.com/reel/$id"
+            var finalUrl = url
+            if (finalUrl.isBlank() && id.isNotBlank()) {
+                finalUrl = if (isIg) "https://www.instagram.com/reel/$id/" else "https://www.facebook.com/reel/$id"
             }
-            if (url.isBlank() || id.isBlank()) continue
+            if (finalUrl.isBlank() || id.isBlank()) continue
 
-            var dur = o.optDouble("duration", 0.0)
-            if (dur <= 0) dur = o.optDouble("videoDuration", 0.0)
-            if (dur <= 0) dur = o.optDouble("durationSec", 0.0)
-            if (dur <= 0) continue                       // no duration → skip
-            val durSec = dur.toInt()
-            if (durSec > maxDur) continue                // too long → never queue
+            var dur = listOf(
+                playback?.optDouble("length_in_second", 0.0) ?: 0.0,
+                o.optDouble("duration", 0.0), o.optDouble("videoDuration", 0.0), o.optDouble("durationSec", 0.0)
+            ).firstOrNull { it > 0 } ?: 0.0
+            if (dur <= 0) {
+                val ms = listOf(
+                    video?.optDouble("playable_duration_in_ms", 0.0) ?: 0.0,
+                    o.optDouble("playable_duration_in_ms", 0.0), o.optDouble("durationMs", 0.0)
+                ).firstOrNull { it > 0 } ?: 0.0
+                if (ms > 0) dur = ms / 1000.0
+            }
+            val durSec = dur.toInt()                      // 0 = unknown → allowed, same as Telegram links
+            if (durSec > maxDur) continue                 // known too long → never queue
             if (id in sentIds || id in existing) continue
 
-            val title = o.optString("title")
-                .ifBlank { o.optString("text") }
-                .ifBlank { o.optString("caption") }
-                .replace('\n', ' ').trim().take(120)
-
-            pool.add(PoolReel(id, url, durSec, title, page))
+            val title = listOf(
+                o.optString("text"), o.optString("title"), o.optString("caption"),
+                o.optJSONObject("message")?.optString("text") ?: ""
+            ).firstOrNull { it.isNotBlank() } ?: ""
+            pool.add(PoolReel(id, finalUrl, durSec, title.replace('\n', ' ').trim().take(120), page))
             added++
         }
         return added
@@ -218,20 +240,15 @@ object PageLinksEngine {
         val cfg = snap.config
         val st = snap.state
         val nowMin = PageLinksStore.minutesOfDay()
-        var due = cfg.startMinute + st.queuedToday * cfg.intervalMin
+        // Next slot = last actual queueing + interval (start time before the first).
+        // Missed slots while the phone was off simply don't exist — no catch-up
+        // burst, and skipped slots never count against the daily limit.
+        val due = if (st.lastQueueMin >= 0) st.lastQueueMin + cfg.intervalMin else cfg.startMinute
 
-        // Missed slots (phone off / paused): skip silently, NEVER burst.
-        if (!forceOne && nowMin > due + cfg.intervalMin) {
-            val missed = ((nowMin - due) / cfg.intervalMin).coerceAtMost(cfg.perDay - st.queuedToday)
-            if (missed > 0) {
-                st.queuedToday += missed
-                AppLog.log("PAGES", "Skipped $missed missed slot(s) — no catch-up burst")
-                due = cfg.startMinute + st.queuedToday * cfg.intervalMin
-            }
+        if (!forceOne) {
+            if (nowMin < due) return
+            if (st.queuedToday >= cfg.perDay) return
         }
-
-        if (!(forceOne || nowMin >= due)) return
-        if (st.queuedToday >= cfg.perDay) return
         if (snap.pool.isEmpty()) return                  // harvest refills; slot fires when ready
 
         // Fair pick: page(s) with the lowest queued-count today, random reel.
@@ -258,8 +275,12 @@ object PageLinksEngine {
         if (ok) {
             snap.pool.removeAll { it.videoId == reel.videoId }
             PageLinksStore.markSent(context, snap, reel.videoId)   // permanent — never again
-            st.queuedToday++
-            st.perPageToday[reel.pageUrl] = (st.perPageToday[reel.pageUrl] ?: 0) + 1
+            st.lastQueueMin = nowMin
+            if (!forceOne) {
+                st.queuedToday++
+                st.perPageToday[reel.pageUrl] = (st.perPageToday[reel.pageUrl] ?: 0) + 1
+            }
+            st.testPending = false
             st.attempts.remove(reel.videoId)
             snap.history.add(PageHistoryEntry(reel.title.ifBlank { reel.videoId }, reel.pageUrl, reel.durationSec, System.currentTimeMillis(), true))
             AppLog.log("PAGES", "Queued reel ${reel.videoId} (${st.queuedToday}/${cfg.perDay} today)")
@@ -270,8 +291,11 @@ object PageLinksEngine {
                 // Broken video must not block the schedule: mark sent anyway.
                 snap.pool.removeAll { it.videoId == reel.videoId }
                 PageLinksStore.markSent(context, snap, reel.videoId)
-                st.queuedToday++
-                st.perPageToday[reel.pageUrl] = (st.perPageToday[reel.pageUrl] ?: 0) + 1
+                if (!forceOne) {
+                    st.queuedToday++
+                    st.perPageToday[reel.pageUrl] = (st.perPageToday[reel.pageUrl] ?: 0) + 1
+                }
+                st.testPending = false
                 snap.history.add(PageHistoryEntry(reel.title.ifBlank { reel.videoId }, reel.pageUrl, reel.durationSec, System.currentTimeMillis(), false))
                 st.lastError = "Reel ${reel.videoId} failed 3× — skipped permanently"
             }
