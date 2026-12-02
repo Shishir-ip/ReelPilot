@@ -101,7 +101,13 @@ fun AppScaffold() {
             startDestination = "dashboard",
             modifier = Modifier.padding(padding)
         ) {
-            composable("dashboard") { DashboardScreen(onOpenSettings = { nav.navigate("settings") { launchSingleTop = true } }) }
+            composable("dashboard") {
+                DashboardScreen(
+                    onOpenSettings = { nav.navigate("settings") { launchSingleTop = true } },
+                    onOpenPageLinks = { nav.navigate("pagelinks") { launchSingleTop = true } }
+                )
+            }
+            composable("pagelinks") { com.reelpilot.app.ui.PageLinksScreen() }
             composable("queue") { QueueScreen() }
             composable("caption") { CaptionScreen() }
             composable("settings") { SettingsScreen(onOpenLogs = { nav.navigate("logs") { launchSingleTop = true } }) }

@@ -153,6 +153,32 @@ object TelegramIngest {
         return false
     }
 
+    /**
+     * Public entry for internal producers (the "Add Page Links" harvester).
+     * Runs the EXACT same path as a link received from Telegram: dedupe,
+     * caption generation, sequential download, queue insertion and the usual
+     * bot notifications ("Queued", downloaded, caption generated…).
+     */
+    suspend fun ingestLink(
+        context: Context,
+        url: String,
+        bot: com.reelpilot.app.data.BotConfig,
+        chatId: Long,
+        title: String
+    ): Boolean {
+        if (bot.token.isBlank()) return false
+        val dao = AppDatabase.get(context).queueDao()
+        enqueue(
+            context, TelegramClient(bot.token), dao,
+            QueueItem(
+                source = "link", url = url, title = title,
+                caption = "", chatId = chatId, botId = bot.id
+            ),
+            bot
+        )
+        return true
+    }
+
     private suspend fun enqueue(
         context: Context,
         client: TelegramClient,

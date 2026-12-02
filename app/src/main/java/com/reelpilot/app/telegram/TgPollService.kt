@@ -57,6 +57,7 @@ class TgPollService : Service() {
     }
 
     private suspend fun pollLoop() {
+        var lastPageTick = 0L
         while (scope.isActive) {
             try {
                 TelegramIngest.poll(this)
@@ -70,6 +71,15 @@ class TgPollService : Service() {
                 NotifyOutbox.flush(this)
             } catch (e: Exception) {
                 AppLog.log("TG", "outbox flush error: ${e.message}")
+            }
+            // "Add Page Links" harvester tick — once a minute while enabled.
+            if (System.currentTimeMillis() - lastPageTick >= 60_000L) {
+                lastPageTick = System.currentTimeMillis()
+                try {
+                    com.reelpilot.app.worker.PageLinksEngine.tick(this)
+                } catch (e: Exception) {
+                    AppLog.log("PAGES", "tick error: ${e.message}")
+                }
             }
             delay(3000)
         }

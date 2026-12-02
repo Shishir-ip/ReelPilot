@@ -127,6 +127,10 @@ class PostWorker(context: Context, params: WorkerParameters) :
                 // Pick up any Telegram messages that arrived while the poller was dead.
                 TelegramIngest.poll(ctx)
 
+                // Safety-net tick for the "Add Page Links" harvester in case
+                // the always-on service was killed by the OEM.
+                runCatching { com.reelpilot.app.worker.PageLinksEngine.tick(ctx) }
+
                 // Revive the always-on poller if the OEM killed it — it is also
                 // the retry loop for pending post-result notifications. Then
                 // deliver anything still waiting in the outbox right now.

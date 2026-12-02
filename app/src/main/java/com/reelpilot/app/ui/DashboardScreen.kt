@@ -52,7 +52,7 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun DashboardScreen(onOpenSettings: () -> Unit) {
+fun DashboardScreen(onOpenSettings: () -> Unit, onOpenPageLinks: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by SettingsRepo.get(context).flow.collectAsState(initial = AppSettings())
@@ -118,6 +118,25 @@ fun DashboardScreen(onOpenSettings: () -> Unit) {
                     enabled = ready > 0,
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("Post next reel now") }
+            }
+        }
+
+        // ---- Add Page Links (automatic reel source)
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val pl = remember { com.reelpilot.app.data.PageLinksStore.load(context) }
+                Text("Add Page Links", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    if (pl.config.enabled)
+                        "Harvesting reels from ${pl.config.pages.size} page(s) — ${pl.pool.size} in pool, ${pl.state.queuedToday}/${pl.config.perDay} queued today"
+                    else
+                        "Collect reels from Facebook/Instagram pages automatically into your queue",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(onClick = onOpenPageLinks, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (pl.config.enabled) "Manage page links" else "Set up page links")
+                }
             }
         }
 
