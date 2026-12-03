@@ -190,7 +190,7 @@ class ReelAccessibilityService : AccessibilityService() {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, 150))
             .build()
-        dispatchGesture(gesture, object : GestureResultCallback() {
+        val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
                 latch.complete(true)
             }
@@ -199,7 +199,36 @@ class ReelAccessibilityService : AccessibilityService() {
                 latch.complete(false)
             }
         }, null)
+        // dispatchGesture can refuse (service busy / screen transitioning);
+        // without this the latch would never complete and the flow would hang.
+        if (!dispatched) return false
         return latch.await()
+    }
+
+    /** Cheap fingerprint of the visible screen, used to detect transitions. */
+    private fun screenSig(): String {
+        val r = root() ?: return ""
+        val all = mutableListOf<AccessibilityNodeInfo>()
+        collectNodes(r, all, 0)
+        val sb = StringBuilder(r.packageName?.toString() ?: "")
+        for (n in all.take(80)) {
+            sb.append('|').append(n.text ?: "").append('!').append(n.contentDescription ?: "")
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Waits until the visible screen actually changes (or [timeoutMs] passes).
+     * Slow devices need this: a fixed delay can fire the next tap before the
+     * app finished opening the next screen, making the tap land nowhere.
+     */
+    private suspend fun waitForScreenChange(before: String, timeoutMs: Long) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            delay(300)
+            val now = screenSig()
+            if (now.isNotEmpty() && now != before) return
+        }
     }
 
     private suspend fun setText(node: AccessibilityNodeInfo, text: String): Boolean {
@@ -282,12 +311,14 @@ class ReelAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * After tapping Share/Post, decide what happened:
+     * After a post, decide what happened:
      *  "confirmed" → "Your post/reel has been shared" style message seen
      *  "gone"      → the composer closed (button + caption field vanished)
      *  "still"     → still sitting on the share screen → tap needs a retry
+     * [sawComposer] must be true for "gone" to count: if no composer was ever
+     * on screen, an empty screen is NOT proof of a completed upload.
      */
-    private suspend fun waitShareResult(timeoutMs: Long, pkg: String): String {
+    private suspend fun waitShareResult(timeoutMs: Long, pkg: String, sawComposer: Boolean = true): String {
         val deadline = System.currentTimeMillis() + timeoutMs
         // Facebook's final button is "POST"; Instagram's is "Share".
         val composerButtons = if (pkg == FACEBOOK_PACKAGE) listOf("next", "post") else listOf("next", "share")
@@ -302,7 +333,8 @@ class ReelAccessibilityService : AccessibilityService() {
                         )
                     ) != null
                 ) return "confirmed"
-                if (exactClickable(r, composerButtons) == null &&
+                if (sawComposer &&
+                    exactClickable(r, composerButtons) == null &&
                     findEditable() == null &&
                     findText(r, listOf("new reel", "create post")) == null
                 ) return "gone"
@@ -545,18 +577,45 @@ class ReelAccessibilityService : AccessibilityService() {
                 step("Manual flow: replaying ${steps.size} recorded steps")
                 delay(5000)  // let the upload section finish loading
                 val (w, h) = realSize()
+                var sawComposer = composerPresent()
                 for ((i, s) in steps.withIndex()) {
-                    tapAt(s.x * w, s.y * h)
+                    val before = screenSig()
+                    // Dispatch the tap; retry once if the system refused it
+                    // (screen mid-transition). Never fire blind taps.
+                    var ok = tapAt(s.x * w, s.y * h)
+                    if (!ok) {
+                        delay(800)
+                        ok = tapAt(s.x * w, s.y * h)
+                    }
                     if (s.isText) {
                         delay(1200)  // let the field take focus
                         val typed = typeIntoFocused(caption)
                         step("Step ${i + 1}/${steps.size}: " + if (typed) "caption typed ✍" else "caption skipped (no editable field)")
                     } else {
-                        step("Manual step ${i + 1}/${steps.size}")
+                        step("Manual step ${i + 1}/${steps.size}" + if (ok) "" else " (tap dispatch failed)")
                     }
+                    if (composerPresent()) sawComposer = true
+                    // Wait for the screen to actually react before the next
+                    // step — slow devices open screens late, and a fixed
+                    // delay alone makes later taps land on the wrong screen.
+                    waitForScreenChange(before, 4000)
+                    if (composerPresent()) sawComposer = true
                     delay(t.manualStepDelaySec * 1000L)
                 }
-                shareResult = waitShareResult(90_000, pkg)
+                // Rescue: if the composer is still open after the last step,
+                // the final Share/Post tap missed — tap the real button once.
+                if (composerPresent()) {
+                    val btn = root()?.let { exactClickable(it, listOf("share", "post")) }
+                    if (btn != null) {
+                        step("Composer still open — tapping Share/Post to finish")
+                        tap(btn)
+                        delay(3000)
+                    }
+                }
+                shareResult = waitShareResult(90_000, pkg, sawComposer)
+                if (shareResult == "still" && !sawComposer) {
+                    step("Flow never reached a share screen — not counting this as posted")
+                }
             } else {
                 // 1) Destination chooser → tap "Feed" so the post goes to the
                 //    feed directly (FB: Your groups/Feed/Reels/Your story;
