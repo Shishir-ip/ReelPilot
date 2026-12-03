@@ -203,11 +203,17 @@ class ReelAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun setText(node: AccessibilityNodeInfo, text: String): Boolean {
-        repeat(2) { attempt ->
+        val probe = text.trim().take(10)
+        repeat(3) { attempt ->
             val args = Bundle()
             args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
-            if (attempt == 0) {
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            delay(250)
+            node.refresh()
+            // Verify the text actually landed — some app versions report
+            // success while ignoring the action.
+            if ((node.text?.toString() ?: "").contains(probe)) return true
+            if (attempt < 2) {
                 tap(node)
                 delay(700)
             }
@@ -762,28 +768,62 @@ class ReelAccessibilityService : AccessibilityService() {
     /**
      * Types `text` into the currently focused editable field. Tries the
      * direct set-text action first, then a clipboard paste as fallback.
-     * Polls for up to 8 seconds — apps can take a moment to focus the box.
+     * Every attempt is VERIFIED by re-reading the field — some devices /
+     * app versions report success while ignoring the text. Polls up to
+     * 10 seconds; apps can take a moment to focus the box.
      */
     private suspend fun typeIntoFocused(text: String): Boolean {
-        val deadline = System.currentTimeMillis() + 8000
+        if (text.isBlank()) return false
+        val probe = text.trim().take(10)
+        val deadline = System.currentTimeMillis() + 10000
         while (System.currentTimeMillis() < deadline) {
             root()?.let { r ->
                 val all = mutableListOf<AccessibilityNodeInfo>()
                 collectNodes(r, all, 0)
-                val target = all.firstOrNull { it.isEditable && it.isFocused }
-                    ?: all.firstOrNull { it.isEditable && it.text?.toString()?.isEmpty() == true }
-                if (target != null) {
+                // Priority: real input focus → focused editable → any
+                // EditText-class box (even if not flagged editable) → any
+                // editable node. Covers older and newer Instagram builds.
+                val candidates = mutableListOf<AccessibilityNodeInfo>()
+                r.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { candidates.add(it) }
+                candidates.addAll(all.filter { it.isEditable && it.isFocused })
+                candidates.addAll(all.filter {
+                    it.className == "android.widget.EditText" ||
+                        it.className == "android.widget.AutoCompleteTextView"
+                })
+                candidates.addAll(all.filter { it.isEditable })
+                for (target in candidates.distinct()) {
+                    // Make sure the field truly holds focus before typing.
+                    target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    if (!target.isFocused) {
+                        tap(target)
+                        delay(600)
+                    }
                     val args = Bundle().apply {
                         putCharSequence(
                             AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                             text
                         )
                     }
-                    if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
+                    target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    delay(300)
+                    target.refresh()
+                    if ((target.text?.toString() ?: "").contains(probe)) {
+                        step("Caption typed (set-text, verified)")
+                        return true
+                    }
+                    // Set-text was ignored → clipboard paste fallback.
                     try {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                         cm.setPrimaryClip(android.content.ClipData.newPlainText("reelpilot_caption", text))
-                        if (target.performAction(AccessibilityNodeInfo.ACTION_PASTE)) return true
+                        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                        if (target.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                            delay(300)
+                            target.refresh()
+                            if ((target.text?.toString() ?: "").contains(probe)) {
+                                step("Caption typed (paste, verified)")
+                                return true
+                            }
+                        }
                     } catch (e: Exception) {
                         AppLog.log("IG", "Paste fallback failed: ${e.message}")
                     }
@@ -791,6 +831,7 @@ class ReelAccessibilityService : AccessibilityService() {
             }
             delay(400)
         }
+        step("Caption NOT typed — no editable field accepted the text")
         return false
     }
 
