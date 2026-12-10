@@ -124,8 +124,10 @@ class PostWorker(context: Context, params: WorkerParameters) :
                     AppLog.log("POST", "Recovered $recovered item(s) stuck in POSTING — back to READY")
                 }
 
-                // Pick up any Telegram messages that arrived while the poller was dead.
-                TelegramIngest.poll(ctx)
+                // Pick up any Telegram messages that arrived while the poller
+                // was dead — instant fetch only, never block the posting check
+                // on a long-poll (the always-on service does the long-polling).
+                TelegramIngest.poll(ctx, longPoll = false)
 
                 // Safety-net tick for the "Add Page Links" harvester in case
                 // the always-on service was killed by the OEM.
@@ -296,7 +298,13 @@ class PostWorker(context: Context, params: WorkerParameters) :
 
                 // Advance THIS bot's schedule so failures don't retry in a
                 // tight loop. Other bots' timelines are untouched.
-                val nextAt = System.currentTimeMillis() + bot.intervalHours * 60 * 60 * 1000L
+                // Times-mode bots follow their daily clock; interval bots
+                // wait one interval from now.
+                val nextAt = if (bot.isTimesMode()) {
+                    QueueScheduler.nextSlotAfter(bot.timesMinutes(), System.currentTimeMillis())
+                } else {
+                    System.currentTimeMillis() + bot.intervalHours * 60 * 60 * 1000L
+                }
                 if (bot.id.isBlank()) {
                     SettingsRepo.get(ctx).setNextPostAt(nextAt)
                 } else {

@@ -71,7 +71,7 @@ fun BotsCard(onToast: (String) -> Unit) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Telegram bots", style = MaterialTheme.typography.titleMedium)
             Text(
-                "Each bot has its own queue. Uploads run in serial order (#1 first) — a time clash between bots never breaks anything. Each bot posts to its own selected apps at its own interval; caption methods are shared.",
+                "Each bot has its own queue. Uploads run in serial order (#1 first) — a time clash between bots never breaks anything. Each bot posts to its own selected apps, either at an interval or at specific daily times you choose; caption methods are shared.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -93,7 +93,7 @@ fun BotsCard(onToast: (String) -> Unit) {
                     Column(Modifier.weight(1f)) {
                         Text(bot.label(), style = MaterialTheme.typography.bodyLarge)
                         Text(
-                            "every ${bot.intervalHours}h · ${SettingsRepo.parseTargets(bot.targets).size} app(s) · ${bot.token.take(8)}…",
+                            "${bot.scheduleLabel()} · ${SettingsRepo.parseTargets(bot.targets).size} app(s) · ${bot.token.take(8)}…",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -147,6 +147,7 @@ fun BotsCard(onToast: (String) -> Unit) {
     }
 }
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun BotEditDialog(
     bot: BotConfig?,
@@ -162,6 +163,17 @@ private fun BotEditDialog(
     var token by remember { mutableStateOf(bot?.token ?: "") }
     var serial by remember { mutableStateOf((bot?.serial ?: 1).toString()) }
     var interval by remember { mutableStateOf(bot?.intervalHours ?: defaultInterval) }
+    var mode by remember { mutableStateOf(bot?.scheduleMode ?: "interval") }
+    var times by remember {
+        mutableStateOf(
+            (bot?.postTimes ?: "").split(',')
+                .map { it.trim() }
+                .filter { Regex("^\\d{1,2}:\\d{2}$").matches(it) }
+                .distinct()
+                .sorted()
+        )
+    }
+    var showTimePicker by remember { mutableStateOf(false) }
     var prompt by remember { mutableStateOf(bot?.prompt ?: "") }
     var targets by remember {
         mutableStateOf(SettingsRepo.parseTargets(bot?.targets ?: defaultTargets).toSet())
@@ -215,13 +227,53 @@ private fun BotEditDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(), singleLine = true
                 )
-                Text("Posting interval: ${interval}h", style = MaterialTheme.typography.bodyMedium)
-                Slider(
-                    value = interval.toFloat(),
-                    onValueChange = { interval = it.toInt() },
-                    valueRange = 1f..48f,
-                    steps = 46
-                )
+                Text("Upload schedule (only this bot):", style = MaterialTheme.typography.bodyMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    androidx.compose.material3.FilterChip(
+                        selected = mode == "interval",
+                        onClick = { mode = "interval" },
+                        label = { Text("⏱ Interval") }
+                    )
+                    androidx.compose.material3.FilterChip(
+                        selected = mode == "times",
+                        onClick = { mode = "times" },
+                        label = { Text("🕐 Specific times") }
+                    )
+                }
+                if (mode == "interval") {
+                    Text("Posting interval: ${interval}h", style = MaterialTheme.typography.bodyMedium)
+                    Slider(
+                        value = interval.toFloat(),
+                        onValueChange = { interval = it.toInt() },
+                        valueRange = 1f..48f,
+                        steps = 46
+                    )
+                } else {
+                    Text(
+                        "One video at each time below, every day. More videos than times roll over to the next day.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (times.isEmpty()) {
+                        Text(
+                            "No times yet — add at least one.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    times.forEach { t ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("🕐 $t", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { times = times - t }) { Text("🗑") }
+                        }
+                    }
+                    OutlinedButton(onClick = { showTimePicker = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text("➕ Add a daily time")
+                    }
+                }
                 Text("Post to apps (only this bot):", style = MaterialTheme.typography.bodyMedium)
                 val customPkgs = targets.filter { pkg -> known.none { it.first == pkg } }
                 val appRows = known + customPkgs.map { it to PostWorker.appLabel(context, it) }
@@ -262,6 +314,7 @@ private fun BotEditDialog(
             TextButton(onClick = {
                 if (token.isBlank()) { onToast("Paste the bot token first"); return@TextButton }
                 if (targets.isEmpty()) { onToast("Select at least one app"); return@TextButton }
+                if (mode == "times" && times.isEmpty()) { onToast("Add at least one daily time"); return@TextButton }
                 onSave(
                     BotConfig(
                         id = bot?.id ?: ("b" + System.currentTimeMillis()),
@@ -269,6 +322,8 @@ private fun BotEditDialog(
                         name = name.trim(),
                         serial = serial.toIntOrNull()?.coerceIn(1, 99) ?: 1,
                         intervalHours = interval,
+                        scheduleMode = mode,
+                        postTimes = times.sorted().joinToString(","),
                         targets = targets.joinToString(","),
                         nextPostAt = bot?.nextPostAt ?: 0L,
                         lastChatId = bot?.lastChatId ?: 0L,
@@ -280,6 +335,28 @@ private fun BotEditDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
+
+    if (showTimePicker) {
+        val now = remember { java.util.Calendar.getInstance() }
+        val tpState = androidx.compose.material3.rememberTimePickerState(
+            initialHour = now.get(java.util.Calendar.HOUR_OF_DAY),
+            initialMinute = now.get(java.util.Calendar.MINUTE),
+            is24Hour = true
+        )
+        AlertDialog(
+            onDismissRequest = { showTimePicker = false },
+            title = { Text("Add a daily posting time") },
+            text = { androidx.compose.material3.TimePicker(state = tpState) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val t = "%02d:%02d".format(tpState.hour, tpState.minute)
+                    if (t !in times) times = (times + t).sorted()
+                    showTimePicker = false
+                }) { Text("Add") }
+            },
+            dismissButton = { TextButton(onClick = { showTimePicker = false }) { Text("Cancel") } }
+        )
+    }
 
     if (showAppPicker) {
         val pm = context.packageManager

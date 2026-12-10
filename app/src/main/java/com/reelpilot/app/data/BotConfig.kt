@@ -18,6 +18,10 @@ data class BotConfig(
     val name: String = "",
     val serial: Int = 1,
     val intervalHours: Int = 2,
+    // "interval" = one video every intervalHours; "times" = one video at
+    // each of the daily postTimes (repeats every day). Chosen per bot.
+    val scheduleMode: String = "interval",
+    val postTimes: String = "",   // CSV of daily "HH:mm", e.g. "09:00,21:30"
     val targets: String = "com.instagram.android",
     val nextPostAt: Long = 0L,
     val lastChatId: Long = 0L,
@@ -30,12 +34,34 @@ data class BotConfig(
 ) {
     fun label(): String = name.ifBlank { "Bot $serial" }
 
+    fun isTimesMode(): Boolean = scheduleMode == "times" && timesMinutes().isNotEmpty()
+
+    /** Daily posting times as minutes-of-day, sorted and deduplicated. */
+    fun timesMinutes(): List<Int> = postTimes.split(',')
+        .mapNotNull { t ->
+            val p = t.trim().split(":", ".")
+            if (p.size == 2) {
+                val h = p[0].toIntOrNull()
+                val m = p[1].toIntOrNull()
+                if (h != null && m != null && h in 0..23 && m in 0..59) h * 60 + m else null
+            } else null
+        }.distinct().sorted()
+
+    /** Short human description of this bot's schedule. */
+    fun scheduleLabel(): String =
+        if (isTimesMode()) "daily " + timesMinutes().joinToString(", ") {
+            "%02d:%02d".format(it / 60, it % 60)
+        }
+        else "every ${intervalHours}h"
+
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("token", token)
         .put("name", name)
         .put("serial", serial)
         .put("interval", intervalHours)
+        .put("mode", scheduleMode)
+        .put("times", postTimes)
         .put("targets", targets)
         .put("nextAt", nextPostAt)
         .put("chat", lastChatId)
@@ -49,6 +75,8 @@ data class BotConfig(
             name = o.optString("name", ""),
             serial = o.optInt("serial", 1),
             intervalHours = o.optInt("interval", 2).coerceIn(1, 72),
+            scheduleMode = if (o.optString("mode", "interval") == "times") "times" else "interval",
+            postTimes = o.optString("times", ""),
             targets = o.optString("targets", "com.instagram.android"),
             nextPostAt = o.optLong("nextAt", 0L),
             lastChatId = o.optLong("chat", 0L),

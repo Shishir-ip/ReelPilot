@@ -128,7 +128,7 @@ private suspend fun addGalleryVideo(context: android.content.Context, uri: andro
  *    to ALL selected apps again;
  *  - nothing is force-posted — the first upload happens at the chosen time.
  */
-private suspend fun reconstructQueue(context: android.content.Context, startAt: Long) {
+private suspend fun reconstructQueue(context: android.content.Context, startAt: Long, onlyBotId: String? = null) {
     val dao = AppDatabase.get(context).queueDao()
     val s = SettingsRepo.get(context).current()
     val bots = SettingsRepo.effectiveBots(s)
@@ -139,17 +139,28 @@ private suspend fun reconstructQueue(context: android.content.Context, startAt: 
         AppLog.log("QUEUE", "Reconstruct: nothing to rebuild")
         return
     }
-    // Each bot's videos rebuild on that bot's own interval, oldest first,
-    // all starting from the chosen date+time.
+    // Each bot's videos rebuild on that bot's OWN schedule (interval or daily
+    // times), oldest first, starting from the chosen date+time. When one bot
+    // is picked, only its queue is touched — other bots keep their slots.
     val groups: List<Pair<com.reelpilot.app.data.BotConfig?, List<QueueItem>>> =
         if (bots.isEmpty()) listOf(null to candidates)
-        else bots.map { b -> b to candidates.filter { SettingsRepo.ownsItem(b, it, bots) } }
+        else bots.filter { onlyBotId == null || it.id == onlyBotId }
+            .map { b -> b to candidates.filter { SettingsRepo.ownsItem(b, it, bots) } }
             .filter { it.second.isNotEmpty() }
     var redownloads = 0
+    var rebuilt = 0
     for ((bot, group) in groups) {
         val intervalMs = (bot?.intervalHours ?: s.intervalHours) * 60 * 60 * 1000L
+        val timesMode = bot?.isTimesMode() == true
+        val minutes = bot?.timesMinutes() ?: emptyList()
+        var cursor = startAt
         group.forEachIndexed { i, item ->
-            val slot = startAt + i * intervalMs
+            val slot = if (timesMode) {
+                if (i == 0) QueueScheduler.firstSlotAtOrAfter(minutes, startAt)
+                else QueueScheduler.nextSlotAfter(minutes, cursor)
+            } else startAt + i * intervalMs
+            cursor = slot
+            rebuilt++
             if (item.status == Status.FAILED && item.localUri == null) {
                 // Download never finished — fetch the video again, keep its slot.
                 dao.requeue(item.id)
@@ -166,8 +177,9 @@ private suspend fun reconstructQueue(context: android.content.Context, startAt: 
                 dao.reconstructItem(item.id, slot)
             }
         }
-        // New downloads after this rebuild flow after the last rebuilt slot.
-        val nextAt = startAt + group.size * intervalMs
+        // New downloads after this rebuild follow that bot's own schedule.
+        val nextAt = if (timesMode) QueueScheduler.nextSlotAfter(minutes, cursor)
+        else startAt + group.size * intervalMs
         if (bot == null || bot.id.isBlank()) {
             SettingsRepo.get(context).setNextPostAt(nextAt)
         } else {
@@ -177,13 +189,15 @@ private suspend fun reconstructQueue(context: android.content.Context, startAt: 
     }
     PostWorker.scheduleOneTime(context)
     val first = SimpleDateFormat("EEE, MMM d HH:mm", Locale.getDefault()).format(Date(startAt))
-    AppLog.log("QUEUE", "Reconstructed ${candidates.size} video(s) from $first")
-    val primary = SettingsRepo.primaryBot(s)
+    AppLog.log("QUEUE", "Reconstructed $rebuilt video(s) from $first")
+    // Report into the rebuilt bot's chat (single-bot pick) or the primary one.
+    val target = if (onlyBotId != null) SettingsRepo.botFor(s, onlyBotId) else SettingsRepo.primaryBot(s)
+    val scopeLabel = if (onlyBotId != null && target != null) "${target.label()}'s queue" else "all bot queues"
     NotifyOutbox.enqueue(
-        context, primary?.lastChatId ?: s.lastChatId,
-        "🛠 Queue reconstructed: ${candidates.size} video(s)\n▶️ First: $first\n⏰ Each bot follows its own interval (oldest video first)\n🔄 App-post progress reset — each video posts to all its bot's selected apps again." +
+        context, target?.lastChatId ?: s.lastChatId,
+        "🛠 Reconstructed $scopeLabel: $rebuilt video(s)\n▶️ First: $first\n⏰ Each bot follows its own schedule (oldest video first)\n🔄 App-post progress reset — each video posts to all its bot's selected apps again." +
             if (redownloads > 0) "\n⬇️ $redownloads failed download(s) will re-download first." else "",
-        primary?.id ?: ""
+        target?.id ?: ""
     )
 }
 
@@ -222,6 +236,8 @@ fun QueueScreen() {
     var editItem by remember { mutableStateOf<QueueItem?>(null) }
     var retryItem by remember { mutableStateOf<QueueItem?>(null) }
     var showReconstruct by remember { mutableStateOf(false) }
+    var showReconBotPicker by remember { mutableStateOf(false) }
+    var reconBotId by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -272,7 +288,47 @@ fun QueueScreen() {
                     }
                 )
             }
-            TextButton(onClick = { showReconstruct = true }) { Text("🛠 Reconstruct") }
+            TextButton(onClick = {
+                if (bots.size > 1) {
+                    // Several queues — ask which bot's queue to rebuild.
+                    showReconBotPicker = true
+                } else {
+                    reconBotId = null
+                    showReconstruct = true
+                }
+            }) { Text("🛠 Reconstruct") }
+            if (showReconBotPicker) {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { showReconBotPicker = false },
+                    title = { Text("Reconstruct which queue?") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                onClick = {
+                                    reconBotId = null
+                                    showReconBotPicker = false
+                                    showReconstruct = true
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("All bots") }
+                            bots.forEach { b ->
+                                TextButton(
+                                    onClick = {
+                                        reconBotId = b.id
+                                        showReconBotPicker = false
+                                        showReconstruct = true
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("#${b.serial} ${b.label()}") }
+                            }
+                        }
+                    },
+                    confirmButton = {},
+                    dismissButton = {
+                        TextButton(onClick = { showReconBotPicker = false }) { Text("Cancel") }
+                    }
+                )
+            }
             TextButton(onClick = {
                 scope.launch {
                     // Only removes posted history — never touches the waiting
@@ -422,15 +478,18 @@ fun QueueScreen() {
         )
     }
 
-    // Reconstruct: rebuild the whole waiting queue from a chosen date+time.
+    // Reconstruct: rebuild the chosen queue(s) from a chosen date+time.
     if (showReconstruct) {
+        val reconBot = reconBotId?.let { id -> bots.firstOrNull { it.id == id } }
         DateTimeDialog(
-            title = "Reconstruct queue",
+            title = if (reconBot != null) "Reconstruct ${reconBot.label()}" else "Reconstruct queue",
             confirmLabel = "Rebuild",
-            onDismiss = { showReconstruct = false },
+            onDismiss = { showReconstruct = false; reconBotId = null },
             onConfirm = { at ->
-                scope.launch { reconstructQueue(context, at) }
+                val target = reconBotId
+                scope.launch { reconstructQueue(context, at, target) }
                 showReconstruct = false
+                reconBotId = null
             }
         )
     }

@@ -35,11 +35,11 @@ class TelegramClient(private val token: String) {
         }
     }
 
-    /** Long-poll for new updates. Returns raw update objects. */
-    suspend fun getUpdates(offset: Long): JSONArray = withContext(Dispatchers.IO) {
+    /** Poll for new updates. [timeout] = long-poll seconds (0 = instant). */
+    suspend fun getUpdates(offset: Long, timeout: Int = 25): JSONArray = withContext(Dispatchers.IO) {
         val body = JSONObject()
             .put("offset", offset)
-            .put("timeout", 25)
+            .put("timeout", timeout)
             .put("allowed_updates", JSONArray().put("message"))
         val req = Request.Builder()
             .url("https://api.telegram.org/bot$token/getUpdates")

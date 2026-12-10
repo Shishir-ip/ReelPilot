@@ -12,6 +12,7 @@ import com.reelpilot.app.data.QueueItem
 import com.reelpilot.app.data.SettingsRepo
 import com.reelpilot.app.util.AppLog
 import com.reelpilot.app.worker.DownloadWorker
+import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
@@ -35,28 +36,62 @@ object TelegramIngest {
     private val pollMutex = kotlinx.coroutines.sync.Mutex()
 
     /** Fetch and process any pending Telegram updates. Returns count processed.
-     *  Every configured bot is polled; each keeps its own update offset. */
-    suspend fun poll(context: Context): Int = pollMutex.withLock {
-        val settings = SettingsRepo.get(context).current()
-        val bots = SettingsRepo.effectiveBots(settings)
-        var processed = 0
-        for (bot in bots) {
-            if (bot.token.isBlank()) continue
-            var cursor = loadOffset(context, bot.id)
+     *  Every configured bot is polled IN PARALLEL (each keeps its own update
+     *  offset), so a command sent to any bot is answered within ~1 second —
+     *  one bot's idle long-poll never delays another bot's replies.
+     *  [longPoll]=false does an instant fetch (used by the posting check so it
+     *  never blocks on Telegram); it skips when a poll cycle is already running. */
+    suspend fun poll(context: Context, longPoll: Boolean = true): Int {
+        if (!longPoll) {
+            // The always-on service is already polling — nothing to add.
+            if (!pollMutex.tryLock()) return 0
             try {
-                val client = TelegramClient(bot.token)
-                val updates = client.getUpdates(cursor)
-                for (i in 0 until updates.length()) {
-                    val update = updates.getJSONObject(i)
-                    cursor = update.getLong("update_id") + 1
-                    if (handleUpdate(context, client, settings, bot, update)) processed++
-                }
-                saveOffset(context, bot.id, cursor)
-            } catch (e: Exception) {
-                AppLog.log("TG", "poll failed for ${bot.label()}: ${e.message}")
+                return pollAll(context, longPoll = false)
+            } finally {
+                pollMutex.unlock()
             }
         }
-        processed
+        return pollMutex.withLock { pollAll(context, longPoll = true) }
+    }
+
+    private suspend fun pollAll(context: Context, longPoll: Boolean): Int =
+        kotlinx.coroutines.coroutineScope {
+            val settings = SettingsRepo.get(context).current()
+            val bots = SettingsRepo.effectiveBots(settings).filter { it.token.isNotBlank() }
+            if (bots.isEmpty()) return@coroutineScope 0
+            val counts = bots.map { bot ->
+                async { pollBot(context, settings, bot, longPoll) }
+            }
+            counts.sumOf { it.await() }
+        }
+
+    private suspend fun pollBot(
+        context: Context,
+        settings: AppSettings,
+        bot: com.reelpilot.app.data.BotConfig,
+        longPoll: Boolean
+    ): Int {
+        var cursor = loadOffset(context, bot.id)
+        var processed = 0
+        try {
+            val client = TelegramClient(bot.token)
+            val updates = client.getUpdates(cursor, if (longPoll) 25 else 0)
+            for (i in 0 until updates.length()) {
+                val update = updates.getJSONObject(i)
+                cursor = update.getLong("update_id") + 1
+                try {
+                    if (handleUpdate(context, client, settings, bot, update)) processed++
+                } catch (e: Exception) {
+                    AppLog.log("TG", "update handling failed for ${bot.label()}: ${e.message}")
+                }
+                // Persist after EVERY update so a later failure can never
+                // re-process (and re-reply to) an already handled message.
+                saveOffset(context, bot.id, cursor)
+            }
+        } catch (e: Exception) {
+            AppLog.log("TG", "poll failed for ${bot.label()}: ${e.message}")
+        }
+        return processed
     }
 
     private suspend fun handleUpdate(

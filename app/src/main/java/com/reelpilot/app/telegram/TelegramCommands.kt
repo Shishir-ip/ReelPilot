@@ -78,7 +78,7 @@ object TelegramCommands {
                 val sb = StringBuilder()
                 sb.append("📊 ReelPilot status — ${bot.label()} (serial ${bot.serial})\n\n")
                 sb.append("▶️ Auto-post: ${if (settings.autoPost) "ON" else "OFF"}\n")
-                sb.append("⏰ Interval: every ${bot.intervalHours}h\n")
+                sb.append("⏰ Schedule: ${bot.scheduleLabel()}\n")
                 sb.append("🎯 Apps: ${SettingsRepo.parseTargets(bot.targets).joinToString(", ") { PostWorker.appLabel(context, it) }}\n")
                 sb.append("📥 Queue: ${active.size} waiting (${ready.size} ready to post)\n")
                 sb.append("📅 Next upload: ${next?.let { fmt(it) } ?: "—"}\n")
@@ -149,7 +149,7 @@ object TelegramCommands {
                     client.sendMessage(chat, "Usage: /interval 3   (1–72 hours)")
                     return true
                 }
-                SettingsRepo.get(context).updateBot(bot.copy(intervalHours = h))
+                SettingsRepo.get(context).updateBot(bot.copy(intervalHours = h, scheduleMode = "interval"))
                 QueueScheduler.reschedule(context)
                 PostWorker.scheduleOneTime(context)
                 client.sendMessage(chat, "⏰ ${bot.label()} interval set: every $h hour(s). Its queue re-slotted.")
